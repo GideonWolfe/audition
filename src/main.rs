@@ -1,4 +1,5 @@
 mod ui;
+mod views;
 
 use gtk::prelude::*;
 use gtk::{Application, glib};
