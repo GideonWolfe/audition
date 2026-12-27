@@ -25,17 +25,18 @@ stored in a database. There is no automatic filesystem watcher yet.
 
 ## Development
 
-Rust (1.85+) and GTK 4 (4.10+) are required. The checked-in Nix flake provides
-the compiler, GTK libraries, and headless GUI test tools on Linux without
-changing system packages.
+Rust (1.85+), GTK 4 (4.10+), and GStreamer (1.20+) are required. The checked-in
+Nix flake provides the compiler, GTK libraries, GStreamer decoding/output
+plugins, and headless GUI test tools on Linux without changing system packages.
 
 ```sh
 nix develop
 cargo run
 ```
 
-On other Linux distributions, install Rust, `pkg-config`, and the GTK 4
-development package through the usual package manager, then run `cargo run`.
+On other Linux distributions, install Rust, `pkg-config`, the GTK 4 and
+GStreamer development packages, and GStreamer's Base, Good, and libav plugins
+through the usual package manager, then run `cargo run`.
 
 ### File-picker runtime settings
 
