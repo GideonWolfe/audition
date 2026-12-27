@@ -356,10 +356,26 @@ impl Browser {
     }
 
     fn play_selected(self: &Rc<Self>, advance: bool) {
-        let Some(path) = self.table.selected_path() else {
+        let Some(mut path) = self.table.selected_path() else {
             return;
         };
+        let skip_current = advance
+            && self
+                .playback
+                .borrow()
+                .as_ref()
+                .is_some_and(|active| active.path == path);
         self.stop_playback();
+        if skip_current {
+            if !self.table.select_next() {
+                // At the end of the visible list, stop rather than wrap or replay.
+                return;
+            }
+            let Some(next) = self.table.selected_path() else {
+                return;
+            };
+            path = next;
+        }
         let id = self.playback_serial.get().wrapping_add(1);
         self.playback_serial.set(id);
         let weak = Rc::downgrade(self);
@@ -763,6 +779,47 @@ mod tests {
         space_pressed(&browser, gdk::ModifierType::SHIFT_MASK);
         wait_for_playback(&browser);
         assert_eq!(browser.table.selected_path(), Some(second.clone()));
+
+        browser.table.selection.set_selected(0);
+        space_pressed(&browser, gdk::ModifierType::empty());
+        let skipped_id = browser.playback.borrow().as_ref().unwrap().id;
+        assert!(key_pressed(
+            &browser,
+            gdk::Key::space,
+            gdk::ModifierType::empty()
+        ));
+        let next_id = browser.playback.borrow().as_ref().unwrap().id;
+        assert_ne!(skipped_id, next_id);
+        assert_eq!(browser.table.selected_path(), Some(second.clone()));
+        assert_eq!(browser.playback.borrow().as_ref().unwrap().path, second);
+        assert!(browser.table.focus.contains_focus());
+        browser.finish_playback(skipped_id, PlaybackEvent::Finished);
+        assert_eq!(browser.playback.borrow().as_ref().unwrap().id, next_id);
+        assert_eq!(browser.table.selected_path(), Some(second.clone()));
+        assert!(key_pressed(
+            &browser,
+            gdk::Key::space,
+            gdk::ModifierType::empty()
+        ));
+        assert_eq!(browser.playback.borrow().as_ref().unwrap().id, next_id);
+        assert_eq!(browser.table.selected_path(), Some(second.clone()));
+        browser.playback_keys.emit_by_name::<()>(
+            "key-released",
+            &[&gdk::Key::space, &0u32, &gdk::ModifierType::empty()],
+        );
+        wait_for_playback(&browser);
+        assert_eq!(browser.table.selected_path(), Some(last.clone()));
+        assert!(browser.playback.borrow().is_none());
+
+        browser.table.selection.set_selected(0);
+        space_pressed(&browser, gdk::ModifierType::empty());
+        browser.table.selection.set_selected(1);
+        space_pressed(&browser, gdk::ModifierType::empty());
+        assert_eq!(browser.table.selected_path(), Some(second.clone()));
+        assert_eq!(browser.playback.borrow().as_ref().unwrap().path, second);
+        wait_for_playback(&browser);
+        assert_eq!(browser.table.selected_path(), Some(last.clone()));
+
         browser.table.selection.set_selected(2);
         space_pressed(&browser, gdk::ModifierType::empty());
         wait_for_playback(&browser);
@@ -771,6 +828,13 @@ mod tests {
             Some(last.clone()),
             "the last row must not wrap"
         );
+        space_pressed(&browser, gdk::ModifierType::empty());
+        let final_id = browser.playback.borrow().as_ref().unwrap().id;
+        space_pressed(&browser, gdk::ModifierType::empty());
+        assert!(browser.playback.borrow().is_none());
+        assert_eq!(browser.table.selected_path(), Some(last.clone()));
+        browser.finish_playback(final_id, PlaybackEvent::Finished);
+        assert_eq!(browser.table.selected_path(), Some(last.clone()));
 
         let name = browser
             .table
@@ -792,6 +856,13 @@ mod tests {
             Some(second.clone()),
             "advance must follow the visible sort order"
         );
+        browser.table.selection.set_selected(0);
+        space_pressed(&browser, gdk::ModifierType::empty());
+        space_pressed(&browser, gdk::ModifierType::empty());
+        assert_eq!(browser.table.selected_path(), Some(second.clone()));
+        assert_eq!(browser.playback.borrow().as_ref().unwrap().path, second);
+        wait_for_playback(&browser);
+        assert_eq!(browser.table.selected_path(), Some(first.clone()));
 
         browser.table.selection.set_selected(0);
         space_pressed(&browser, gdk::ModifierType::empty());
@@ -822,6 +893,11 @@ mod tests {
         wait_for_playback(&browser);
         assert_eq!(browser.table.selected_path(), Some(last.clone()));
         assert_eq!(browser.tree.selected_path(), Some(root.join("Nested")));
+        space_pressed(&browser, gdk::ModifierType::empty());
+        space_pressed(&browser, gdk::ModifierType::empty());
+        assert!(browser.playback.borrow().is_none());
+        assert_eq!(browser.table.selected_path(), Some(last.clone()));
+        assert_eq!(browser.table.visible(), 1);
 
         space_pressed(&browser, gdk::ModifierType::empty());
         browser.tree.selection.set_selected(1);

@@ -199,7 +199,7 @@ impl SampleTable {
         Some(object.borrow::<Sample>().path.clone())
     }
 
-    pub fn select_next(&self) {
+    pub fn select_next(&self) -> bool {
         if let Some(next) = self.selection.selected().checked_add(1) {
             if next < self.selection.n_items() {
                 self.selection.set_selected(next);
@@ -209,8 +209,10 @@ impl SampleTable {
                     gtk::ListScrollFlags::NONE
                 };
                 self.view.scroll_to(next, None, flags, None);
+                return true;
             }
         }
+        false
     }
 
     pub fn replace(&self, samples: Vec<Sample>) {

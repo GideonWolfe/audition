@@ -29,16 +29,21 @@ stored in a database. There is no automatic filesystem watcher yet.
 Select a sample and keep focus in the sample list:
 
 - **Space:** play the clip, then select the next visible row when it finishes.
+  Press Space again before it finishes to stop it and immediately select and
+  play the next visible clip.
 - **Shift+Space:** play the clip without advancing selection. Shift is checked
   when Space is pressed; it does not need to stay held for the whole clip.
+  During playback, Shift+Space restarts the selected clip rather than skipping.
 - **Escape:** stop playback without advancing.
 
-Advancing selects the next clip but does **not** autoplay it. The current folder
-filter and column sort determine the order; the final row stays selected rather
-than wrapping. Manually changing selection or folders cancels deferred advance,
-and decoding/output errors leave selection in place. Pressing Space again
-restarts the selected clip and replaces any current playback; holding Space
-does not repeatedly restart it. Closing the window stops audio.
+Finishing a clip selects the next one but does **not** autoplay it. Only a fresh
+Space press during playback skips ahead and starts the next clip. The current
+folder filter and column sort determine the order; pressing Space during the
+last clip stops it and keeps the final row selected instead of wrapping.
+Manually changing selection or folders cancels deferred advance, and Space
+plays a newly selected clip rather than skipping over it. Decoding/output errors
+leave selection in place. Holding Space does not repeatedly restart or skip
+clips. Closing the window stops audio.
 The next row is scrolled into view using GTK's native row-navigation API;
 keyboard focus follows it only while focus is already in the sample list.
 
@@ -92,9 +97,9 @@ are disabled for this test to exercise GTK's native fallback regardless of
 desktop configuration. It uses temporary folders and an in-memory settings
 backend, never the real library or saved picker preferences.
 It also sends Space/Shift+Space through the actual GTK key handler and decodes
-short WAVs into a silent sink, checking completion-driven selection, sorting,
-filtering, repeats/restarts, errors, stopping, and window-close cleanup without
-playing sound through speakers.
+short WAVs into a silent sink, checking completion-driven selection, immediate
+skipping, sorting, filtering, repeats/restarts, errors, and window-close cleanup
+without playing sound through speakers.
 The GUI test runs in a subprocess with private XDG config/data/cache directories
 set before GTK starts, so it never loads the user's recent-file history.
 
