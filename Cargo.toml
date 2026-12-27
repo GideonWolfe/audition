@@ -1,0 +1,12 @@
+[package]
+name = "audition"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "A minimal GTK sample browser for electronic music production"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.10", features = ["v4_10"] }
+
+[profile.dev]
+debug = 0
