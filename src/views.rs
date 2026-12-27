@@ -145,6 +145,8 @@ pub struct SampleTable {
     store: gio::ListStore,
     filter: gtk::CustomFilter,
     pub filtered: gtk::FilterListModel,
+    pub selection: gtk::SingleSelection,
+    pub focus: gtk::EventControllerFocus,
     pub view: gtk::ColumnView,
 }
 
@@ -168,7 +170,9 @@ impl SampleTable {
             .autoselect(false)
             .can_unselect(true)
             .build();
-        let view = gtk::ColumnView::new(Some(selection));
+        let view = gtk::ColumnView::new(Some(selection.clone()));
+        let focus = gtk::EventControllerFocus::new();
+        view.add_controller(focus.clone());
         let name = sample_column("Sample", SampleColumn::Name, true, 240);
         view.append_column(&name);
         view.append_column(&sample_column("Format", SampleColumn::Format, false, 80));
@@ -180,7 +184,32 @@ impl SampleTable {
             store,
             filter,
             filtered,
+            selection,
+            focus,
             view,
+        }
+    }
+
+    pub fn selected_path(&self) -> Option<PathBuf> {
+        let object = self
+            .selection
+            .selected_item()?
+            .downcast::<glib::BoxedAnyObject>()
+            .ok()?;
+        Some(object.borrow::<Sample>().path.clone())
+    }
+
+    pub fn select_next(&self) {
+        if let Some(next) = self.selection.selected().checked_add(1) {
+            if next < self.selection.n_items() {
+                self.selection.set_selected(next);
+                let flags = if self.focus.contains_focus() {
+                    gtk::ListScrollFlags::FOCUS
+                } else {
+                    gtk::ListScrollFlags::NONE
+                };
+                self.view.scroll_to(next, None, flags, None);
+            }
         }
     }
 

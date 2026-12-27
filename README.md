@@ -9,6 +9,7 @@ A minimal, native GTK 4 sample browser for electronic music production.
 - Browse an expandable folder tree, or select **All samples** for the full library.
 - Selecting a folder includes samples in its subfolders.
 - Sort the central list by sample name, format, folder, or file size using column headers.
+- Audition the selected sample with **Space**, or use **Shift+Space** to keep its selection.
 - Rescan after changing files on disk; selection is preserved when possible.
 - Remove a source from the library without deleting any files.
 
@@ -23,9 +24,31 @@ settings are reported rather than silently overwritten; fix the file and use
 **Rescan** to retry. The sample catalog is rebuilt from disk on startup, not
 stored in a database. There is no automatic filesystem watcher yet.
 
+## Keyboard auditioning
+
+Select a sample and keep focus in the sample list:
+
+- **Space:** play the clip, then select the next visible row when it finishes.
+- **Shift+Space:** play the clip without advancing selection. Shift is checked
+  when Space is pressed; it does not need to stay held for the whole clip.
+- **Escape:** stop playback without advancing.
+
+Advancing selects the next clip but does **not** autoplay it. The current folder
+filter and column sort determine the order; the final row stays selected rather
+than wrapping. Manually changing selection or folders cancels deferred advance,
+and decoding/output errors leave selection in place. Pressing Space again
+restarts the selected clip and replaces any current playback; holding Space
+does not repeatedly restart it. Closing the window stops audio.
+The next row is scrolled into view using GTK's native row-navigation API;
+keyboard focus follows it only while focus is already in the sample list.
+
+Playback uses GStreamer and the system's default audio output. Files are decoded
+on demand; missing files, unavailable output devices, and unsupported/corrupt
+audio are reported in the window rather than advancing to another sample.
+
 ## Development
 
-Rust (1.85+), GTK 4 (4.10+), and GStreamer (1.20+) are required. The checked-in
+Rust (1.85+), GTK 4 (4.12+), and GStreamer (1.20+) are required. The checked-in
 Nix flake provides the compiler, GTK libraries, GStreamer decoding/output
 plugins, and headless GUI test tools on Linux without changing system packages.
 
@@ -68,6 +91,12 @@ sorting, rescanning, and source persistence under a virtual X server. Portals
 are disabled for this test to exercise GTK's native fallback regardless of
 desktop configuration. It uses temporary folders and an in-memory settings
 backend, never the real library or saved picker preferences.
+It also sends Space/Shift+Space through the actual GTK key handler and decodes
+short WAVs into a silent sink, checking completion-driven selection, sorting,
+filtering, repeats/restarts, errors, stopping, and window-close cleanup without
+playing sound through speakers.
+The GUI test runs in a subprocess with private XDG config/data/cache directories
+set before GTK starts, so it never loads the user's recent-file history.
 
 ## Incremental plan
 
@@ -80,13 +109,16 @@ Each slice should remain runnable and receive its own commit.
 5. **Auditioning:** quick playback from the list and keyboard controls.
 6. **Visualization:** waveform and frequency spectrum during playback.
 
-The foundation and folder-browsing slices are implemented. Fuzzy search,
-editable labels, playback, and visualization are deliberately left for separate
-commits. No web frontend, database, or audio engine is needed at this stage.
+The foundation, folder browsing, and keyboard auditioning are implemented.
+Fuzzy search, editable labels, and visualization remain separate slices.
+The audio backend is independent of the interface; its decoding tests use a
+silent sink and do not need speakers or an audio server.
+No web frontend or database is needed at this stage.
 
 ## Layout
 
 - [src/catalog.rs](src/catalog.rs): filesystem discovery and directory hierarchy.
 - [src/config.rs](src/config.rs): source-folder validation and atomic settings writes.
+- [src/playback.rs](src/playback.rs): asynchronous GStreamer playback and decoding tests.
 - [src/views.rs](src/views.rs): virtualized GTK folder tree and sortable sample table.
 - [src/ui.rs](src/ui.rs): window, source actions, background tasks, and GUI integration test.
