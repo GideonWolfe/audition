@@ -37,6 +37,18 @@ cargo run
 On other Linux distributions, install Rust, `pkg-config`, and the GTK 4
 development package through the usual package manager, then run `cargo run`.
 
+### File-picker runtime settings
+
+GTK's folder picker needs the `org.gtk.gtk4.Settings.FileChooser` GSettings
+schema. Nix stores this separately from GTK's normal data directory; the
+development shell exposes the GTK and desktop schemas through `XDG_DATA_DIRS`.
+After updating the shell, exit an already-open development shell and enter
+`nix develop` again (or use `nix develop -c cargo run`).
+
+If the schema is unavailable, **Add folder** now reports an error instead of
+allowing GTK to abort. No desktop-portal configuration changes are needed for
+this fix.
+
 ## Checks
 
 Run these inside the development shell:
@@ -45,13 +57,16 @@ Run these inside the development shell:
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-GTK_A11Y=none GDK_BACKEND=x11 GSK_RENDERER=cairo xvfb-run -a cargo test -- --include-ignored --test-threads=1
+GTK_A11Y=none GDK_BACKEND=x11 GDK_DEBUG=no-portals GSK_RENDERER=cairo GSETTINGS_BACKEND=memory xvfb-run -a cargo test -- --include-ignored --test-threads=1
 ```
 
 The GUI smoke test is ignored by default so ordinary tests do not require a
-display. The final command exercises the window, background scanning, folder
-filtering, sorting, rescanning, and source persistence under a virtual X server.
-It uses temporary folders and never touches the real library or settings.
+display. The final command opens and cancels the actual GTK picker, checks its
+missing-schema guard, and exercises background scanning, folder filtering,
+sorting, rescanning, and source persistence under a virtual X server. Portals
+are disabled for this test to exercise GTK's native fallback regardless of
+desktop configuration. It uses temporary folders and an in-memory settings
+backend, never the real library or saved picker preferences.
 
 ## Incremental plan
 

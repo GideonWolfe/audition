@@ -216,6 +216,32 @@ fn set_margins(widget: &impl IsA<gtk::Widget>, margin: i32) {
     widget.set_margin_end(margin);
 }
 
+fn select_sample_folder(
+    parent: &ApplicationWindow,
+    schemas: Option<&gio::SettingsSchemaSource>,
+    cancellable: Option<&gio::Cancellable>,
+    callback: impl FnOnce(Result<gio::File, glib::Error>) + 'static,
+) -> Result<(), &'static str> {
+    // GTK constructs its fallback chooser even when a portal may be available.
+    // Missing schemas cause a fatal GLib error, not a recoverable dialog error.
+    if schemas
+        .and_then(|source| source.lookup("org.gtk.gtk4.Settings.FileChooser", true))
+        .is_none()
+    {
+        return Err(
+            "GTK 4's file-picker settings are unavailable. Start Audition in a fresh \
+             development shell, or install the GTK 4 runtime schemas.",
+        );
+    }
+    let dialog = gtk::FileDialog::builder()
+        .title("Add sample folder")
+        .accept_label("Add folder")
+        .modal(true)
+        .build();
+    dialog.select_folder(Some(parent), cancellable, callback);
+    Ok(())
+}
+
 impl Browser {
     fn reload(self: &Rc<Self>) {
         if self.scanning.get() {
@@ -241,13 +267,9 @@ impl Browser {
         let Some(window) = self.window.upgrade() else {
             return;
         };
-        let dialog = gtk::FileDialog::builder()
-            .title("Add sample folder")
-            .accept_label("Add folder")
-            .modal(true)
-            .build();
         let weak = Rc::downgrade(self);
-        dialog.select_folder(Some(&window), None::<&gio::Cancellable>, move |result| {
+        let schemas = gio::SettingsSchemaSource::default();
+        let opened = select_sample_folder(&window, schemas.as_ref(), None, move |result| {
             let Some(browser) = weak.upgrade() else {
                 return;
             };
@@ -262,6 +284,9 @@ impl Browser {
                 Err(error) => browser.show_notice(&format!("Could not choose a folder: {error}")),
             }
         });
+        if let Err(message) = opened {
+            self.show_notice(message);
+        }
     }
 
     fn add_source(self: &Rc<Self>, path: &Path) {
@@ -421,6 +446,52 @@ mod tests {
 
     use super::*;
 
+    fn assert_picker_opens_and_cancels(window: &ApplicationWindow) {
+        let main_loop = glib::MainLoop::new(None, false);
+        let completed_loop = main_loop.clone();
+        let result = Rc::new(RefCell::new(None));
+        let completed_result = Rc::clone(&result);
+        let cancellable = gio::Cancellable::new();
+        let schemas = gio::SettingsSchemaSource::default();
+        select_sample_folder(
+            window,
+            schemas.as_ref(),
+            Some(&cancellable),
+            move |result| {
+                completed_result.replace(Some(result));
+                completed_loop.quit();
+            },
+        )
+        .expect("the development environment should support the GTK file picker");
+
+        glib::timeout_add_local_once(Duration::from_millis(100), move || cancellable.cancel());
+        let timed_out = Rc::new(Cell::new(false));
+        let deadline_flag = Rc::clone(&timed_out);
+        let deadline_loop = main_loop.clone();
+        let deadline = glib::timeout_add_local_once(Duration::from_secs(10), move || {
+            deadline_flag.set(true);
+            deadline_loop.quit();
+        });
+        main_loop.run();
+        if !timed_out.get() {
+            deadline.remove();
+        }
+        assert!(
+            !timed_out.get(),
+            "the picker should finish after cancellation"
+        );
+        let result = result
+            .borrow_mut()
+            .take()
+            .expect("picker callback should run");
+        let error = result.expect_err("cancelling must not select a sample folder");
+        assert!(
+            error.matches(gtk::DialogError::Cancelled)
+                || error.matches(gio::IOErrorEnum::Cancelled),
+            "unexpected picker error: {error}"
+        );
+    }
+
     fn wait_for_scan(browser: &Rc<Browser>) {
         if !browser.scanning.get() {
             return;
@@ -473,6 +544,15 @@ mod tests {
         assert!(browser.add_button.is_sensitive());
         assert!(!browser.remove_button.is_sensitive());
         window.present();
+        let missing_schema = select_sample_folder(&window, None, None, |_| {
+            panic!("a picker with missing schemas must not start")
+        });
+        assert!(
+            missing_schema.is_err(),
+            "missing schemas should be recoverable"
+        );
+        assert_picker_opens_and_cancels(&window);
+        assert!(!config_path.exists(), "cancelling must not save a source");
 
         browser.add_source(&root);
         assert!(browser.scanning.get());

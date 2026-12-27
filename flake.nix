@@ -12,6 +12,9 @@
       devShells = forEachSystem (system:
         let
           pkgs = import nixpkgs { inherit system; };
+          schemaDataDirs = pkgs.lib.concatMapStringsSep ":"
+            (package: "${package}/share/gsettings-schemas/${package.name}")
+            [ pkgs.gtk4 pkgs.gsettings-desktop-schemas ];
         in
         {
           default = pkgs.mkShell {
@@ -24,10 +27,10 @@
               xvfb-run
             ];
 
-            buildInputs = [ pkgs.gtk4 ];
+            buildInputs = [ pkgs.gtk4 pkgs.gsettings-desktop-schemas ];
 
             shellHook = ''
-              export XDG_DATA_DIRS="${pkgs.lib.makeSearchPath "share" [ pkgs.gtk4 pkgs.hicolor-icon-theme pkgs.adwaita-icon-theme ]}:''${XDG_DATA_DIRS:-}"
+              export XDG_DATA_DIRS="${schemaDataDirs}:${pkgs.lib.makeSearchPath "share" [ pkgs.gtk4 pkgs.hicolor-icon-theme pkgs.adwaita-icon-theme ]}:''${XDG_DATA_DIRS:-}"
             '';
           };
         });
