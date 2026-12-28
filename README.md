@@ -39,15 +39,19 @@ saved configuration provides an app accent:
 ```
 
 Add this object alongside the existing `roots`; keep your configured folders.
-Set `accent_color` to an opaque six-digit hex color such as `"#7c3aed"` to
-customize search-match text, selected sample rows, and the playing-sample
-status. Missing theme settings or `null` inherit GTK without installing an
-accent override. Other widgets, fonts, backgrounds, and light/dark appearance
-continue to come from GTK.
+Set `accent_color` to `"#7c3aed"` for an opaque accent or `"#7c3aed80"` for
+about 50% opacity. Both `#RRGGBB` and `#RRGGBBAA` are supported; the last two
+digits are opacity (`00` transparent, `ff` opaque), not a leading alpha channel.
+The accent customizes search-match text, selected sample rows, the
+playing-sample status, and the shared visualizer accent. Missing theme settings
+or `null` inherit GTK without installing an accent override. Other widgets,
+fonts, backgrounds, and light/dark appearance continue to come from GTK.
 
-Selected text uses contrasting black or white, and matching characters remain
-readable on the accented selection background. Styling is scoped to the app
-window, not the desktop or other windows. After editing the configuration,
+Opaque selected backgrounds use contrasting black or white text. Translucent
+selection tints keep GTK's normal foreground, and selected search matches
+remain fully readable rather than fading with the accent. Nonselected matches
+use the configured alpha; `00` makes the colored match text invisible.
+Styling is scoped to the app window, not the desktop or other windows. After editing the configuration,
 use **Rescan** to reload it; invalid colors are reported without overwriting
 settings or replacing the last valid theme. There is no theme editor UI yet.
 

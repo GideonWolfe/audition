@@ -20,9 +20,9 @@
       "properties": {
         "accent_color": {
           "type": ["string", "null"],
-          "pattern": "^#[0-9a-fA-F]{6}$",
+          "pattern": "^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$",
           "default": null,
-          "description": "Opaque sRGB #RRGGBB accent for search matches, selected samples, and future visualizers. Null inherits GTK."
+          "description": "sRGB #RRGGBB or #RRGGBBAA accent for search matches, selected samples, and visualizers. AA is opacity: 00 transparent, ff opaque. Null inherits GTK."
         }
       }
     }

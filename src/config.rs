@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// An opaque sRGB accent, validated before it reaches CSS or Pango markup.
+/// An sRGB/RGBA accent, validated before it reaches CSS or Pango markup.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(try_from = "String", into = "String")]
 pub struct AccentColor(String);
@@ -13,11 +13,13 @@ impl TryFrom<String> for AccentColor {
     type Error = String;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        if value.len() != 7
+        if !matches!(value.len(), 7 | 9)
             || !value.starts_with('#')
             || !value.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
         {
-            return Err("theme.accent_color must be null or a color in #RRGGBB format".into());
+            return Err(
+                "theme.accent_color must be null or a color in #RRGGBB or #RRGGBBAA format".into(),
+            );
         }
         Ok(Self(value.to_ascii_lowercase()))
     }
@@ -34,7 +36,43 @@ impl AccentColor {
         &self.0
     }
 
-    /// Choose black or white according to relative luminance for selected text.
+    pub fn rgb(&self) -> &str {
+        &self.0[..7]
+    }
+
+    /// Eight-bit opacity; RGB-only accents are fully opaque.
+    pub fn alpha(&self) -> u8 {
+        if self.0.len() == 9 {
+            u8::from_str_radix(&self.0[7..9], 16).expect("AccentColor contains validated hex alpha")
+        } else {
+            u8::MAX
+        }
+    }
+
+    pub fn is_opaque(&self) -> bool {
+        self.alpha() == u8::MAX
+    }
+
+    /// GTK CSS supports rgba(); Pango uses separate RGB and alpha attributes.
+    pub fn css_color(&self) -> String {
+        if self.is_opaque() {
+            return self.rgb().to_owned();
+        }
+        let channels = [1, 3, 5].map(|start| {
+            u8::from_str_radix(&self.0[start..start + 2], 16)
+                .expect("AccentColor contains validated hex channels")
+        });
+        format!(
+            "rgba({}, {}, {}, {:.8})",
+            channels[0],
+            channels[1],
+            channels[2],
+            f64::from(self.alpha()) / 255.0
+        )
+    }
+
+    /// Choose black or white for opaque selected backgrounds. For translucent
+    /// colors, callers must retain theme text or account for the real backdrop.
     pub fn foreground(&self) -> &'static str {
         let channels = [1, 3, 5].map(|start| {
             let channel = u8::from_str_radix(&self.0[start..start + 2], 16)
@@ -229,7 +267,9 @@ mod tests {
             "red",
             "123456",
             "#abc",
-            "#12345678",
+            "#1234567",
+            "#123456789",
+            "#123456zz",
             "#12ggff",
             "#112233; color: red",
             "#é1234",
@@ -257,6 +297,54 @@ mod tests {
                 foreground
             );
         }
+    }
+
+    #[test]
+    fn rgba_accents_preserve_and_normalize_alpha() {
+        for (input, normalized, alpha) in [
+            ("#Aa33FF80", "#aa33ff80", 128),
+            ("#Aa33FF00", "#aa33ff00", 0),
+            ("#Aa33FFFF", "#aa33ffff", 255),
+            ("#Aa33FF", "#aa33ff", 255),
+        ] {
+            let color = AccentColor::try_from(input.to_owned()).unwrap();
+            assert_eq!(color.as_str(), normalized);
+            assert_eq!(color.rgb(), "#aa33ff");
+            assert_eq!(color.alpha(), alpha);
+            assert_eq!(color.is_opaque(), alpha == 255);
+            let json = serde_json::to_string(&color).unwrap();
+            assert_eq!(serde_json::from_str::<AccentColor>(&json).unwrap(), color);
+        }
+        let translucent = AccentColor::try_from("#7c3aed80".to_owned()).unwrap();
+        assert_eq!(translucent.css_color(), "rgba(124, 58, 237, 0.50196078)");
+        assert_eq!(
+            AccentColor::try_from("#11223300".to_owned())
+                .unwrap()
+                .css_color(),
+            "rgba(17, 34, 51, 0.00000000)"
+        );
+        assert_eq!(
+            AccentColor::try_from("#112233ff".to_owned())
+                .unwrap()
+                .css_color(),
+            "#112233"
+        );
+    }
+
+    #[test]
+    fn rgba_theme_survives_settings_save_and_source_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sources.json");
+        let mut config: SourceConfig =
+            serde_json::from_str(r##"{"theme":{"accent_color":"#3366FF80"}}"##).unwrap();
+        config.add_root(directory.path()).unwrap();
+        config.save(&path).unwrap();
+        assert_eq!(SourceConfig::load(&path).unwrap(), config);
+        config.remove_root(directory.path());
+        config.save(&path).unwrap();
+        assert_eq!(SourceConfig::load(&path).unwrap().theme, config.theme);
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json["theme"]["accent_color"], "#3366ff80");
     }
 
     #[test]

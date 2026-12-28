@@ -483,13 +483,20 @@ fn highlighted_text(
     for range in search.matching_ranges(text) {
         markup.push_str(&glib::markup_escape_text(&text[previous..range.start]));
         markup.push_str("<b><u>");
+        let accent = accent.filter(|accent| !selected || accent.is_opaque());
         if let Some(accent) = accent {
             let foreground = if selected {
                 accent.foreground()
             } else {
-                accent.as_str()
+                accent.rgb()
             };
-            markup.push_str(&format!("<span foreground=\"{foreground}\">"));
+            if selected || accent.is_opaque() {
+                markup.push_str(&format!("<span foreground=\"{foreground}\">"));
+            } else {
+                // RGBA foreground syntax also supports alpha 00. Pango's
+                // separate alpha attribute rejects zero, even as a percentage.
+                markup.push_str(&format!("<span foreground=\"{}\">", accent.as_str()));
+            }
         }
         markup.push_str(&glib::markup_escape_text(&text[range.clone()]));
         if accent.is_some() {
@@ -544,5 +551,35 @@ mod tests {
             highlighted_text(&mut search, "Snare.wav", Some(&color), false),
             "Snare.wav"
         );
+    }
+
+    #[test]
+    fn rgba_highlights_use_pango_alpha_without_dimming_selected_text() {
+        let mut search = SampleSearch::default();
+        search.set_query("snare");
+        for (value, alpha) in [("#3366ff80", 32896), ("#3366ff00", 0)] {
+            let accent = AccentColor::try_from(value.to_owned()).unwrap();
+            let markup = highlighted_text(&mut search, "Snare <&>.wav", Some(&accent), false);
+            assert!(markup.contains(&format!("foreground=\"{value}\"")));
+            let (attributes, text, _) = gtk::pango::parse_markup(&markup, '\0').unwrap();
+            assert_eq!(text, "Snare <&>.wav");
+            let attribute = attributes
+                .iterator()
+                .get(gtk::pango::AttrType::ForegroundAlpha)
+                .unwrap();
+            assert_eq!(
+                attribute
+                    .downcast_ref::<gtk::pango::AttrInt>()
+                    .unwrap()
+                    .value(),
+                alpha
+            );
+            let selected = highlighted_text(&mut search, "Snare.wav", Some(&accent), true);
+            assert_eq!(selected, "<b><u>Snare</u></b>.wav");
+        }
+        let opaque = AccentColor::try_from("#3366ffff".to_owned()).unwrap();
+        let markup = highlighted_text(&mut search, "Snare.wav", Some(&opaque), false);
+        assert!(markup.contains("foreground=\"#3366ff\""));
+        assert!(!markup.contains("alpha="));
     }
 }

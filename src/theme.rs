@@ -66,7 +66,7 @@ impl AppTheme {
     #[allow(deprecated)]
     pub fn accent_color(&self, widget: &impl IsA<gtk::Widget>) -> gdk::RGBA {
         if let Some(accent) = self.accent_override() {
-            if let Ok(color) = gdk::RGBA::parse(accent.as_str()) {
+            if let Ok(color) = gdk::RGBA::parse(accent.css_color()) {
                 return color;
             }
         }
@@ -91,8 +91,13 @@ impl Drop for AppTheme {
 }
 
 fn accent_css(scope: &str, accent: &AccentColor) -> String {
-    let color = accent.as_str();
-    let foreground = accent.foreground();
+    let color = accent.css_color();
+    let foreground = if accent.is_opaque() {
+        accent.foreground()
+    } else {
+        // A transparent tint cannot determine contrast without its backdrop.
+        "@theme_fg_color"
+    };
     format!(
         ".{scope} .audition-samples row:selected {{ background-color: {color}; color: {foreground}; }}\n\
          .{scope} .audition-samples row:selected label {{ color: {foreground}; }}\n\
@@ -114,5 +119,16 @@ mod tests {
         );
         assert!(css.contains("background-color: #ffcc00; color: #000000"));
         assert!(!css.contains("@define-color"));
+    }
+
+    #[test]
+    fn translucent_accents_use_rgba_and_keep_theme_text() {
+        let accent = AccentColor::try_from("#3366ff80".to_owned()).unwrap();
+        let css = accent_css("audition-theme-1", &accent);
+        assert!(css.contains("background-color: rgba(51, 102, 255, 0.50196078)"));
+        assert!(css.contains("color: @theme_fg_color"));
+        let rgba = gdk::RGBA::parse(accent.css_color()).unwrap();
+        assert!((rgba.alpha() - 128.0 / 255.0).abs() < 0.000001);
+        assert!((rgba.red() - 51.0 / 255.0).abs() < 0.000001);
     }
 }
