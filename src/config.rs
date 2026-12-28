@@ -4,10 +4,73 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+/// An opaque sRGB accent, validated before it reaches CSS or Pango markup.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(try_from = "String", into = "String")]
+pub struct AccentColor(String);
+
+impl TryFrom<String> for AccentColor {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.len() != 7
+            || !value.starts_with('#')
+            || !value.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+        {
+            return Err("theme.accent_color must be null or a color in #RRGGBB format".into());
+        }
+        Ok(Self(value.to_ascii_lowercase()))
+    }
+}
+
+impl From<AccentColor> for String {
+    fn from(color: AccentColor) -> Self {
+        color.0
+    }
+}
+
+impl AccentColor {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Choose black or white according to relative luminance for selected text.
+    pub fn foreground(&self) -> &'static str {
+        let channels = [1, 3, 5].map(|start| {
+            let channel = u8::from_str_radix(&self.0[start..start + 2], 16)
+                .expect("AccentColor contains validated hex channels")
+                as f64
+                / 255.0;
+            if channel <= 0.04045 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        let luminance = channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
+        let black_contrast = (luminance + 0.05) / 0.05;
+        let white_contrast = 1.05 / (luminance + 0.05);
+        if black_contrast >= white_contrast {
+            "#000000"
+        } else {
+            "#ffffff"
+        }
+    }
+}
+
+/// Keep GTK's theme unless an app accent is explicitly configured.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ThemeConfig {
+    pub accent_color: Option<AccentColor>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SourceConfig {
     #[serde(default)]
     pub roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub theme: ThemeConfig,
 }
 
 impl SourceConfig {
@@ -134,9 +197,97 @@ mod tests {
 
             let config = SourceConfig {
                 roots: vec![PathBuf::from(OsString::from_vec(vec![0xff]))],
+                ..SourceConfig::default()
             };
             assert!(config.save(&path).is_err());
             assert_eq!(fs::read(&path).unwrap(), before);
         }
+    }
+
+    #[test]
+    fn legacy_and_missing_theme_configs_inherit_gtk() {
+        for json in [
+            r#"{"roots":[]}"#,
+            r#"{"theme":{}}"#,
+            r#"{"theme":{"accent_color":null}}"#,
+        ] {
+            let config: SourceConfig = serde_json::from_str(json).unwrap();
+            assert_eq!(config.theme, ThemeConfig::default());
+        }
+        let example: SourceConfig =
+            serde_json::from_str(include_str!("../config.example.json")).unwrap();
+        assert_eq!(example, SourceConfig::default());
+    }
+
+    #[test]
+    fn accent_colors_are_validated_and_normalized() {
+        let color = AccentColor::try_from("#Aa33FF".to_owned()).unwrap();
+        assert_eq!(color.as_str(), "#aa33ff");
+        assert_eq!(serde_json::to_string(&color).unwrap(), "\"#aa33ff\"");
+        for invalid in [
+            "",
+            "red",
+            "123456",
+            "#abc",
+            "#12345678",
+            "#12ggff",
+            "#112233; color: red",
+            "#é1234",
+        ] {
+            assert!(AccentColor::try_from(invalid.to_owned()).is_err());
+        }
+        assert!(
+            serde_json::from_str::<SourceConfig>(r##"{"theme":{"accent_colour":"#123456"}}"##)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn accent_foreground_is_readable_on_light_and_dark_colors() {
+        for (color, foreground) in [
+            ("#ffffff", "#000000"),
+            ("#ffcc00", "#000000"),
+            ("#000000", "#ffffff"),
+            ("#003366", "#ffffff"),
+        ] {
+            assert_eq!(
+                AccentColor::try_from(color.to_owned())
+                    .unwrap()
+                    .foreground(),
+                foreground
+            );
+        }
+    }
+
+    #[test]
+    fn theme_survives_source_changes_and_atomic_saves() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sources.json");
+        let mut config = SourceConfig {
+            theme: ThemeConfig {
+                accent_color: Some(AccentColor::try_from("#7C3AED".to_owned()).unwrap()),
+            },
+            ..SourceConfig::default()
+        };
+        config.add_root(directory.path()).unwrap();
+        config.save(&path).unwrap();
+        assert_eq!(SourceConfig::load(&path).unwrap(), config);
+        config.remove_root(directory.path());
+        config.save(&path).unwrap();
+        assert_eq!(SourceConfig::load(&path).unwrap().theme, config.theme);
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["theme"]["accent_color"], "#7c3aed");
+    }
+
+    #[test]
+    fn invalid_theme_is_reported_without_overwriting_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sources.json");
+        let contents = br#"{"roots":[],"theme":{"accent_color":"not a color"}}"#;
+        fs::write(&path, contents).unwrap();
+        let error = SourceConfig::load(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("theme.accent_color"));
+        assert_eq!(fs::read(&path).unwrap(), contents);
     }
 }

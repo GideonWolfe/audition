@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use audition::catalog::{Folder, Sample};
+use audition::config::AccentColor;
 use audition::search::SampleSearch;
 use gtk::prelude::*;
 use gtk::{gio, glib};
@@ -155,7 +156,10 @@ pub struct SampleTable {
 }
 
 impl SampleTable {
-    pub fn new(selected_folder: Rc<RefCell<Option<PathBuf>>>) -> Self {
+    pub fn new(
+        selected_folder: Rc<RefCell<Option<PathBuf>>>,
+        accent_display: &gtk::EntryBuffer,
+    ) -> Self {
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
         let search = Rc::new(RefCell::new(SampleSearch::default()));
         let filter_search = Rc::clone(&search);
@@ -178,6 +182,7 @@ impl SampleTable {
             .can_unselect(true)
             .build();
         let view = gtk::ColumnView::new(Some(selection.clone()));
+        view.add_css_class("audition-samples");
         let focus = gtk::EventControllerFocus::new();
         view.add_controller(focus.clone());
         let query_display = gtk::EntryBuffer::new(None::<&str>);
@@ -188,6 +193,7 @@ impl SampleTable {
             240,
             &search,
             &query_display,
+            accent_display,
         );
         view.append_column(&name);
         view.append_column(&sample_column(
@@ -197,6 +203,7 @@ impl SampleTable {
             80,
             &search,
             &query_display,
+            accent_display,
         ));
         view.append_column(&sample_column(
             "Folder",
@@ -205,6 +212,7 @@ impl SampleTable {
             240,
             &search,
             &query_display,
+            accent_display,
         ));
         view.append_column(&sample_column(
             "Size",
@@ -213,6 +221,7 @@ impl SampleTable {
             100,
             &search,
             &query_display,
+            accent_display,
         ));
         let ranking_search = Rc::clone(&search);
         let relevance = gtk::CustomSorter::new(move |a, b| {
@@ -360,10 +369,12 @@ fn sample_column(
     width: i32,
     search: &Rc<RefCell<SampleSearch>>,
     query_display: &gtk::EntryBuffer,
+    accent_display: &gtk::EntryBuffer,
 ) -> gtk::ColumnViewColumn {
     let factory = gtk::SignalListItemFactory::new();
     let cell_search = Rc::clone(search);
     let cell_query = query_display.clone();
+    let cell_accent = accent_display.clone();
     factory.connect_setup(move |_, object| {
         let item = object.downcast_ref::<gtk::ListItem>().unwrap();
         let label = gtk::Label::builder()
@@ -390,18 +401,31 @@ fn sample_column(
             "text",
         );
         let search = Rc::clone(&cell_search);
+        let accent = gtk::PropertyExpression::new(
+            gtk::EntryBuffer::static_type(),
+            Some(gtk::ConstantExpression::new(&cell_accent)),
+            "text",
+        );
+        let selected = gtk::PropertyExpression::new(
+            gtk::ListItem::static_type(),
+            None::<&gtk::Expression>,
+            "selected",
+        );
         let text = gtk::ClosureExpression::new::<String>(
-            [model_item, query],
+            [model_item, query, accent, selected],
             glib::closure_local!(move |_: glib::Object,
                                        object: Option<glib::BoxedAnyObject>,
-                                       _query: String| {
+                                       _query: String,
+                                       accent: String,
+                                       selected: bool| {
                 let Some(object) = object else {
                     return String::new();
                 };
                 let sample = object.borrow::<Sample>();
                 let text = field.text(&sample);
                 if matches!(field, SampleColumn::Name | SampleColumn::Folder) {
-                    highlighted_text(&mut search.borrow_mut(), &text)
+                    let accent = AccentColor::try_from(accent).ok();
+                    highlighted_text(&mut search.borrow_mut(), &text, accent.as_ref(), selected)
                 } else {
                     glib::markup_escape_text(&text).into()
                 }
@@ -448,13 +472,29 @@ fn to_gtk_order(order: Ordering) -> gtk::Ordering {
     }
 }
 
-fn highlighted_text(search: &mut SampleSearch, text: &str) -> String {
+fn highlighted_text(
+    search: &mut SampleSearch,
+    text: &str,
+    accent: Option<&AccentColor>,
+    selected: bool,
+) -> String {
     let mut markup = String::new();
     let mut previous = 0;
     for range in search.matching_ranges(text) {
         markup.push_str(&glib::markup_escape_text(&text[previous..range.start]));
         markup.push_str("<b><u>");
+        if let Some(accent) = accent {
+            let foreground = if selected {
+                accent.foreground()
+            } else {
+                accent.as_str()
+            };
+            markup.push_str(&format!("<span foreground=\"{foreground}\">"));
+        }
         markup.push_str(&glib::markup_escape_text(&text[range.clone()]));
+        if accent.is_some() {
+            markup.push_str("</span>");
+        }
         markup.push_str("</u></b>");
         previous = range.end;
     }
@@ -471,18 +511,38 @@ mod tests {
         let mut search = SampleSearch::default();
         search.set_query("snare");
         assert_eq!(
-            highlighted_text(&mut search, "Snare <&>.wav"),
+            highlighted_text(&mut search, "Snare <&>.wav", None, false),
             "<b><u>Snare</u></b> &lt;&amp;&gt;.wav"
         );
         search.set_query("kck drms");
         assert_eq!(
-            highlighted_text(&mut search, "Kick.wav"),
+            highlighted_text(&mut search, "Kick.wav", None, false),
             "<b><u>K</u></b>i<b><u>ck</u></b>.wav"
         );
         search.set_query("");
         assert_eq!(
-            highlighted_text(&mut search, "Kick <&>.wav"),
+            highlighted_text(&mut search, "Kick <&>.wav", None, false),
             "Kick &lt;&amp;&gt;.wav"
+        );
+    }
+
+    #[test]
+    fn accent_highlights_keep_selected_text_readable() {
+        let mut search = SampleSearch::default();
+        search.set_query("snare");
+        let color = AccentColor::try_from("#003366".to_owned()).unwrap();
+        assert!(
+            highlighted_text(&mut search, "Snare.wav", Some(&color), false)
+                .contains("foreground=\"#003366\"")
+        );
+        assert!(
+            highlighted_text(&mut search, "Snare.wav", Some(&color), true)
+                .contains("foreground=\"#ffffff\"")
+        );
+        search.set_query("");
+        assert_eq!(
+            highlighted_text(&mut search, "Snare.wav", Some(&color), false),
+            "Snare.wav"
         );
     }
 }

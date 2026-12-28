@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Audition configuration",
+  "description": "Sample sources and optional app theme. Missing theme settings inherit GTK.",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "roots": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": [],
+      "description": "Sample source directories. Audition canonicalizes folders added in the UI."
+    },
+    "theme": {
+      "type": "object",
+      "additionalProperties": false,
+      "default": { "accent_color": null },
+      "properties": {
+        "accent_color": {
+          "type": ["string", "null"],
+          "pattern": "^#[0-9a-fA-F]{6}$",
+          "default": null,
+          "description": "Opaque sRGB #RRGGBB accent for search matches, selected samples, and future visualizers. Null inherits GTK."
+        }
+      }
+    }
+  }
+}

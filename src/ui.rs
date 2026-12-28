@@ -5,6 +5,7 @@ use std::rc::Rc;
 use audition::catalog::{self, Catalog};
 use audition::config::SourceConfig;
 use audition::playback::{Playback, PlaybackEvent};
+use audition::theme::AppTheme;
 use gtk::prelude::*;
 use gtk::{Application, ApplicationWindow, Box, Button, Label, Orientation, gdk, gio, glib};
 
@@ -23,6 +24,7 @@ struct Browser {
     config: RefCell<SourceConfig>,
     config_loaded: Cell<bool>,
     scanning: Cell<bool>,
+    theme: RefCell<AppTheme>,
     playback: RefCell<Option<ActivePlayback>>,
     playback_serial: Cell<u64>,
     audio_sink: RefCell<Option<gst::Element>>,
@@ -64,7 +66,8 @@ fn build_window_at(app: &Application, config_path: PathBuf) -> (ApplicationWindo
 
     let selected_folder = Rc::new(RefCell::new(None));
     let tree = FolderTree::new();
-    let table = SampleTable::new(Rc::clone(&selected_folder));
+    let accent_display = gtk::EntryBuffer::new(None::<&str>);
+    let table = SampleTable::new(Rc::clone(&selected_folder), &accent_display);
     let playback_keys = gtk::EventControllerKey::new();
     // Run before GTK's built-in Space binding can alter row selection.
     playback_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -163,6 +166,7 @@ fn build_window_at(app: &Application, config_path: PathBuf) -> (ApplicationWindo
         .hexpand(true)
         .visible(false)
         .build();
+    playback_status.add_css_class("audition-playback-status");
     footer.append(&playback_status);
     content.append(&footer);
     let keyboard_hint = Label::new(Some(
@@ -198,6 +202,7 @@ fn build_window_at(app: &Application, config_path: PathBuf) -> (ApplicationWindo
         config: RefCell::new(SourceConfig::default()),
         config_loaded: Cell::new(false),
         scanning: Cell::new(false),
+        theme: RefCell::new(AppTheme::new(&window, accent_display)),
         playback: RefCell::new(None),
         playback_serial: Cell::new(0),
         audio_sink: RefCell::new(None),
@@ -355,6 +360,7 @@ fn build_window_at(app: &Application, config_path: PathBuf) -> (ApplicationWindo
     let controller = Rc::clone(&browser);
     window.connect_close_request(move |_| {
         controller.stop_playback();
+        controller.theme.borrow_mut().reset();
         controller.window.set(None);
         glib::Propagation::Proceed
     });
@@ -519,13 +525,14 @@ impl Browser {
         }
         match SourceConfig::load(&self.config_path) {
             Ok(config) => {
+                self.theme.borrow_mut().apply(&config.theme);
                 self.config.replace(config);
                 self.config_loaded.set(true);
                 self.scan();
             }
             Err(error) => {
                 self.config_loaded.set(false);
-                self.show_notice(&format!("Could not read saved folders: {error}"));
+                self.show_notice(&format!("Could not read configuration: {error}"));
                 self.notice
                     .set_tooltip_text(Some(&self.config_path.to_string_lossy()));
                 self.update_status();
@@ -591,7 +598,7 @@ impl Browser {
                 self.config.replace(config);
                 self.scan();
             }
-            Err(error) => self.show_notice(&format!("Could not save sample folders: {error}")),
+            Err(error) => self.show_notice(&format!("Could not save configuration: {error}")),
         }
     }
 
@@ -721,6 +728,8 @@ mod tests {
     use std::fs;
     use std::time::Duration;
 
+    use audition::config::{AccentColor, ThemeConfig};
+
     use super::*;
 
     fn key_pressed(browser: &Browser, key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
@@ -834,6 +843,114 @@ mod tests {
             child = widget.next_sibling();
         }
         None
+    }
+
+    fn assert_theme_configuration(app: &Application, sandbox: &Path) {
+        let (native_window, native) =
+            build_window_at(app, sandbox.join("native-theme/sources.json"));
+        native_window.present();
+        let native_accent = native.theme.borrow().accent_color(&native.table.view);
+        let native_text = native.playback_status.color();
+        assert!(native.theme.borrow().accent_override().is_none());
+
+        let root = sandbox.join("Theme samples");
+        fs::create_dir(&root).unwrap();
+        write_silent_wav(&root.join("snare.wav"));
+        let path = sandbox.join("custom-theme/sources.json");
+        let mut config = SourceConfig {
+            roots: vec![root.clone()],
+            theme: ThemeConfig {
+                accent_color: Some(AccentColor::try_from("#3366FF".to_owned()).unwrap()),
+            },
+        };
+        config.save(&path).unwrap();
+        let (window, browser) = build_window_at(app, path.clone());
+        window.present();
+        wait_for_scan(&browser);
+        assert_eq!(
+            browser.theme.borrow().accent_override().unwrap().as_str(),
+            "#3366ff"
+        );
+        assert_eq!(
+            browser.theme.borrow().accent_color(&browser.table.view),
+            gdk::RGBA::parse("#3366ff").unwrap()
+        );
+        assert_eq!(
+            native.theme.borrow().accent_color(&native.table.view),
+            native_accent
+        );
+        assert_eq!(native.playback_status.color(), native_text);
+        search_for(&browser, "snare");
+        let label = find_label(browser.table.view.upcast_ref(), "snare.wav").unwrap();
+        assert!(label.label().contains("foreground=\"#3366ff\""));
+        browser.table.selection.set_selected(0);
+        assert!(label.label().contains("foreground=\"#ffffff\""));
+
+        config.theme.accent_color = Some(AccentColor::try_from("#ffcc00".to_owned()).unwrap());
+        config.save(&path).unwrap();
+        browser.reload();
+        wait_for_scan(&browser);
+        assert_eq!(browser.search_entry.text(), "snare");
+        assert_eq!(
+            browser.theme.borrow().accent_color(&browser.table.view),
+            gdk::RGBA::parse("#ffcc00").unwrap()
+        );
+        browser.table.selection.set_selected(0);
+        let label = find_label(browser.table.view.upcast_ref(), "snare.wav").unwrap();
+        assert!(label.label().contains("foreground=\"#000000\""));
+        assert_eq!(
+            label.color(),
+            gdk::RGBA::parse("#000000").unwrap(),
+            "selected row text must use the configured contrasting foreground"
+        );
+        assert_eq!(native.playback_status.color(), native_text);
+
+        let extra = sandbox.join("Extra theme source");
+        fs::create_dir(&extra).unwrap();
+        browser.add_source(&extra);
+        wait_for_scan(&browser);
+        assert_eq!(SourceConfig::load(&path).unwrap().theme, config.theme);
+        browser.tree.selection.set_selected(2);
+        browser.remove_source();
+        wait_for_scan(&browser);
+        assert_eq!(SourceConfig::load(&path).unwrap().theme, config.theme);
+
+        let valid = fs::read(&path).unwrap();
+        let mut invalid: serde_json::Value = serde_json::from_slice(&valid).unwrap();
+        invalid["theme"]["accent_color"] = serde_json::Value::String("#zzzzzz".into());
+        let invalid = serde_json::to_vec(&invalid).unwrap();
+        fs::write(&path, &invalid).unwrap();
+        browser.reload();
+        assert!(browser.notice.get_visible());
+        assert!(!browser.config_loaded.get());
+        assert_eq!(
+            browser.theme.borrow().accent_override().unwrap().as_str(),
+            "#ffcc00"
+        );
+        assert_eq!(fs::read(&path).unwrap(), invalid);
+
+        config.theme = ThemeConfig::default();
+        config.save(&path).unwrap();
+        browser.reload();
+        wait_for_scan(&browser);
+        assert!(browser.config_loaded.get());
+        assert!(browser.theme.borrow().accent_override().is_none());
+        assert_eq!(
+            browser.theme.borrow().accent_color(&browser.table.view),
+            native_accent
+        );
+        let label = find_label(browser.table.view.upcast_ref(), "snare.wav").unwrap();
+        assert!(
+            !label.label().contains("foreground="),
+            "resetting must remove the accent from existing search highlights"
+        );
+        assert!(label.label().contains("<b><u>snare</u></b>"));
+        window.close();
+        assert_eq!(
+            native.theme.borrow().accent_color(&native.table.view),
+            native_accent
+        );
+        native_window.close();
     }
 
     fn assert_typed_snare_search(app: &Application, sandbox: &Path) {
@@ -1597,5 +1714,6 @@ mod tests {
         assert_keyboard_auditioning(&app, sandbox.path());
         assert_search_filtering(&app, sandbox.path());
         assert_typed_snare_search(&app, sandbox.path());
+        assert_theme_configuration(&app, sandbox.path());
     }
 }

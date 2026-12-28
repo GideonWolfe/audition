@@ -25,6 +25,38 @@ settings are reported rather than silently overwritten; fix the file and use
 **Rescan** to retry. The sample catalog is rebuilt from disk on startup, not
 stored in a database. There is no automatic filesystem watcher yet.
 
+## Theme configuration
+
+GTK's existing theme remains the default. The optional `theme` object in the
+saved configuration provides an app accent:
+
+```json
+{
+  "theme": {
+    "accent_color": null
+  }
+}
+```
+
+Add this object alongside the existing `roots`; keep your configured folders.
+Set `accent_color` to an opaque six-digit hex color such as `"#7c3aed"` to
+customize search-match text, selected sample rows, and the playing-sample
+status. Missing theme settings or `null` inherit GTK without installing an
+accent override. Other widgets, fonts, backgrounds, and light/dark appearance
+continue to come from GTK.
+
+Selected text uses contrasting black or white, and matching characters remain
+readable on the accented selection background. Styling is scoped to the app
+window, not the desktop or other windows. After editing the configuration,
+use **Rescan** to reload it; invalid colors are reported without overwriting
+settings or replacing the last valid theme. There is no theme editor UI yet.
+
+See [config.schema.json](config.schema.json) for the JSON schema and
+[config.example.json](config.example.json) for a default example. The example
+has no sample roots; do not replace your existing configuration wholesale.
+[src/theme.rs](src/theme.rs) exposes the same resolved accent color for future
+waveform and spectrum visualizers, falling back to GTK when unset.
+
 ## Fuzzy search
 
 The search bar filters as you type, with a short delay to avoid rescanning the
@@ -150,6 +182,7 @@ No web frontend or database is needed at this stage.
 
 - [src/catalog.rs](src/catalog.rs): filesystem discovery and directory hierarchy.
 - [src/config.rs](src/config.rs): source-folder validation and atomic settings writes.
+- [src/theme.rs](src/theme.rs): scoped accent styling and native GTK color fallback.
 - [src/playback.rs](src/playback.rs): asynchronous GStreamer playback and decoding tests.
 - [src/search.rs](src/search.rs): reusable, case-insensitive fuzzy matching and unit tests.
 - [src/views.rs](src/views.rs): virtualized GTK folder tree and sortable sample table.

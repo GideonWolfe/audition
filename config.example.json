@@ -1,0 +1,7 @@
+{
+  "$schema": "./config.schema.json",
+  "roots": [],
+  "theme": {
+    "accent_color": null
+  }
+}

@@ -1,6 +1,7 @@
-//! Sample catalog, source settings, and playback independent of the GTK interface.
+//! Sample-library functionality and scoped GTK theme support.
 
 pub mod catalog;
 pub mod config;
 pub mod playback;
 pub mod search;
+pub mod theme;
