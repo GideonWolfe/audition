@@ -28,6 +28,8 @@ struct Browser {
     audio_sink: RefCell<Option<gst::Element>>,
     space_down: Cell<bool>,
     playback_keys: gtk::EventControllerKey,
+    search_keys: gtk::EventControllerKey,
+    search_entry: gtk::SearchEntry,
     selected_folder: Rc<RefCell<Option<PathBuf>>>,
     tree: FolderTree,
     table: SampleTable,
@@ -36,6 +38,7 @@ struct Browser {
     refresh_button: Button,
     stack: gtk::Stack,
     scope: Label,
+    empty_title: Label,
     empty_hint: Label,
     status: Label,
     notice: Label,
@@ -101,10 +104,22 @@ fn build_window_at(app: &Application, config_path: PathBuf) -> (ApplicationWindo
         .label("All samples")
         .xalign(0.0)
         .ellipsize(gtk::pango::EllipsizeMode::End)
+        .hexpand(true)
         .build();
     scope.add_css_class("heading");
-    set_margins(&scope, 16);
-    content.append(&scope);
+    let search_entry = gtk::SearchEntry::builder()
+        .placeholder_text("Search samples…")
+        .width_request(280)
+        .build();
+    search_entry.set_search_delay(100);
+    search_entry.set_tooltip_text(Some(
+        "Fuzzy search: best filename matches first · Ctrl+F: focus · Enter: browse results · Esc: clear",
+    ));
+    let toolbar = Box::new(Orientation::Horizontal, 16);
+    set_margins(&toolbar, 16);
+    toolbar.append(&scope);
+    toolbar.append(&search_entry);
+    content.append(&toolbar);
     let notice = Label::builder()
         .wrap(true)
         .xalign(0.0)
@@ -173,6 +188,9 @@ fn build_window_at(app: &Application, config_path: PathBuf) -> (ApplicationWindo
         .child(&panes)
         .build();
     window.set_titlebar(Some(&header));
+    let search_keys = gtk::EventControllerKey::new();
+    search_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    window.add_controller(search_keys.clone());
 
     let browser = Rc::new(Browser {
         window: window.downgrade(),
@@ -185,6 +203,8 @@ fn build_window_at(app: &Application, config_path: PathBuf) -> (ApplicationWindo
         audio_sink: RefCell::new(None),
         space_down: Cell::new(false),
         playback_keys,
+        search_keys,
+        search_entry,
         selected_folder,
         tree,
         table,
@@ -193,12 +213,60 @@ fn build_window_at(app: &Application, config_path: PathBuf) -> (ApplicationWindo
         refresh_button,
         stack,
         scope,
+        empty_title,
         empty_hint,
         status,
         notice,
         spinner,
         playback_status,
     });
+    let weak = Rc::downgrade(&browser);
+    browser
+        .search_keys
+        .connect_key_pressed(move |_, key, _, modifiers| {
+            if key.to_lower() == gdk::Key::f
+                && modifiers.contains(gdk::ModifierType::CONTROL_MASK)
+                && !modifiers.intersects(
+                    gdk::ModifierType::ALT_MASK
+                        | gdk::ModifierType::SUPER_MASK
+                        | gdk::ModifierType::META_MASK
+                        | gdk::ModifierType::HYPER_MASK,
+                )
+            {
+                if let Some(browser) = weak.upgrade() {
+                    browser.search_entry.grab_focus();
+                    browser.search_entry.select_region(0, -1);
+                    return glib::Propagation::Stop;
+                }
+            }
+            glib::Propagation::Proceed
+        });
+    let weak = Rc::downgrade(&browser);
+    browser.search_entry.connect_changed(move |_| {
+        // Cancel deferred navigation as soon as text is edited, before debounce.
+        if let Some(browser) = weak.upgrade() {
+            if let Some(active) = browser.playback.borrow_mut().as_mut() {
+                active.advance = false;
+            }
+        }
+    });
+    let weak = Rc::downgrade(&browser);
+    browser.search_entry.connect_search_changed(move |_| {
+        if let Some(browser) = weak.upgrade() {
+            browser.apply_search();
+        }
+    });
+    let weak = Rc::downgrade(&browser);
+    browser.search_entry.connect_activate(move |_| {
+        if let Some(browser) = weak.upgrade() {
+            // Apply pending text before moving focus; Enter never starts audio.
+            browser.apply_search();
+            browser.table.focus_result();
+        }
+    });
+    browser
+        .search_entry
+        .connect_stop_search(|entry| entry.set_text(""));
     let weak = Rc::downgrade(&browser);
     browser
         .playback_keys
@@ -328,6 +396,11 @@ fn select_sample_folder(
 }
 
 impl Browser {
+    fn apply_search(&self) {
+        self.table.set_query(&self.search_entry.text());
+        self.update_status();
+    }
+
     fn handle_playback_key(
         self: &Rc<Self>,
         key: gdk::Key,
@@ -623,10 +696,17 @@ impl Browser {
         }
         if self.table.visible() == 0 {
             self.stack.set_visible_child_name("empty");
+            self.empty_title.set_text(if self.table.has_query() {
+                "No matching samples"
+            } else {
+                "No samples yet"
+            });
             self.empty_hint.set_text(if scanning {
                 "Looking for audio files…"
             } else if self.config.borrow().roots.is_empty() {
                 "Add a folder to start your library.\nSubfolders are scanned automatically."
+            } else if self.table.has_query() {
+                "Try fewer letters or another folder.\nClear the filter to show all samples in this folder."
             } else {
                 "No supported audio files in this folder.\nChoose another folder or rescan."
             });
@@ -698,6 +778,336 @@ mod tests {
             writer.write_sample(0i16).unwrap();
         }
         writer.finalize().unwrap();
+    }
+
+    fn search_for(browser: &Browser, query: &str) {
+        edit_search(browser, query, |entry| entry.set_text(query));
+    }
+
+    fn edit_search(browser: &Browser, query: &str, edit: impl FnOnce(&gtk::SearchEntry)) {
+        if browser.search_entry.text() == query {
+            return;
+        }
+        let main_loop = glib::MainLoop::new(None, false);
+        let completed = Rc::new(Cell::new(false));
+        let completed_flag = Rc::clone(&completed);
+        let completed_loop = main_loop.clone();
+        let requested = query.to_owned();
+        let handler = browser.search_entry.connect_search_changed(move |entry| {
+            if entry.text() == requested {
+                completed_flag.set(true);
+                completed_loop.quit();
+            }
+        });
+        let timed_out = Rc::new(Cell::new(false));
+        let deadline_flag = Rc::clone(&timed_out);
+        let deadline_loop = main_loop.clone();
+        let deadline = glib::timeout_add_local_once(Duration::from_secs(5), move || {
+            deadline_flag.set(true);
+            deadline_loop.quit();
+        });
+        edit(&browser.search_entry);
+        if !completed.get() {
+            main_loop.run();
+        }
+        browser.search_entry.disconnect(handler);
+        if !timed_out.get() {
+            deadline.remove();
+        }
+        assert!(
+            completed.get(),
+            "GTK should apply the debounced search text"
+        );
+    }
+
+    fn find_label(widget: &gtk::Widget, text: &str) -> Option<gtk::Label> {
+        if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+            if label.text() == text {
+                return Some(label.clone());
+            }
+        }
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            if let Some(label) = find_label(&widget, text) {
+                return Some(label);
+            }
+            child = widget.next_sibling();
+        }
+        None
+    }
+
+    fn assert_typed_snare_search(app: &Application, sandbox: &Path) {
+        let root = sandbox.join("Rustwave");
+        fs::create_dir_all(root.join("Snares")).unwrap();
+        let strong = root.join("Z_Snare_01.wav");
+        let weak = root.join("A_s_n_a_r_e.wav");
+        let synth = root.join("Synth_01.wav");
+        let folder_only = root.join("Snares/kick.wav");
+        for path in [&strong, &weak, &synth, &folder_only] {
+            write_silent_wav(path);
+        }
+        let (window, browser) =
+            build_window_at(app, sandbox.join("snare-search-settings/sources.json"));
+        window.present();
+        browser.add_source(&root);
+        wait_for_scan(&browser);
+        edit_search(&browser, "snare", |entry| {
+            entry.grab_focus();
+            let mut position = 0;
+            for letter in "snare".chars() {
+                entry.insert_text(&letter.to_string(), &mut position);
+            }
+        });
+        assert_eq!(browser.table.visible(), 3);
+        assert_eq!(
+            result_paths(&browser.table),
+            vec![strong.clone(), weak, folder_only]
+        );
+        assert_eq!(browser.status.text(), "3 of 4 samples");
+        let label = find_label(browser.table.view.upcast_ref(), "Z_Snare_01.wav")
+            .expect("the matching filename should be rendered");
+        assert!(label.label().contains("<b><u>Snare</u></b>"));
+        search_for(&browser, "snr");
+        let label = find_label(browser.table.view.upcast_ref(), "Z_Snare_01.wav").unwrap();
+        assert!(
+            label.label().contains("<b><u>Sn</u></b>"),
+            "unexpected highlights: {}",
+            label.label()
+        );
+        assert!(
+            !label.label().contains("<b><u>Snare</u></b>"),
+            "existing rows must refresh highlights when the query changes"
+        );
+        search_for(&browser, "");
+        assert_eq!(browser.table.visible(), 4);
+        assert_eq!(
+            result_paths(&browser.table)[0].file_name().unwrap(),
+            "A_s_n_a_r_e.wav"
+        );
+        let label = find_label(browser.table.view.upcast_ref(), "Z_Snare_01.wav").unwrap();
+        assert!(
+            !label.label().contains("<b>"),
+            "clearing must remove old highlights"
+        );
+        let name = browser
+            .table
+            .view
+            .columns()
+            .item(0)
+            .and_downcast::<gtk::ColumnViewColumn>()
+            .unwrap();
+        browser
+            .table
+            .view
+            .sort_by_column(Some(&name), gtk::SortType::Descending);
+        search_for(&browser, "snare");
+        assert_eq!(
+            result_paths(&browser.table)[0],
+            strong,
+            "relevance must precede the column sort"
+        );
+        search_for(&browser, "");
+        assert_eq!(
+            result_paths(&browser.table)[0],
+            strong,
+            "clearing must restore the selected column sort"
+        );
+        window.close();
+    }
+
+    fn result_paths(table: &SampleTable) -> Vec<PathBuf> {
+        (0..table.selection.n_items())
+            .map(|position| {
+                let object = table
+                    .selection
+                    .item(position)
+                    .and_downcast::<glib::BoxedAnyObject>()
+                    .unwrap();
+                object.borrow::<catalog::Sample>().path.clone()
+            })
+            .collect()
+    }
+
+    fn assert_search_filtering(app: &Application, sandbox: &Path) {
+        let root = sandbox.join("Library");
+        fs::create_dir_all(root.join("Drums")).unwrap();
+        fs::create_dir_all(root.join("Synths")).unwrap();
+        let kick = root.join("Drums/A_Kick.wav");
+        let pad = root.join("Drums/B_Pad.wav");
+        let long = root.join("Drums/C_Kick_Long.wav");
+        let synth = root.join("Synths/D_Kick.wav");
+        for path in [&kick, &pad, &long, &synth] {
+            write_silent_wav(path);
+        }
+        let config_path = sandbox.join("search-settings/sources.json");
+        let (window, browser) = build_window_at(app, config_path.clone());
+        browser.audio_sink.replace(Some(
+            gst::ElementFactory::make("fakesink")
+                .property("sync", true)
+                .build()
+                .unwrap(),
+        ));
+        window.present();
+        browser.add_source(&root);
+        wait_for_scan(&browser);
+        let saved = fs::read(&config_path).unwrap();
+        assert_eq!(browser.table.visible(), 4);
+
+        search_for(&browser, "kck");
+        assert_eq!(
+            result_paths(&browser.table),
+            vec![kick.clone(), long.clone(), synth.clone()]
+        );
+        assert_eq!(browser.status.text(), "3 of 4 samples");
+        assert_eq!(
+            browser.stack.visible_child_name().as_deref(),
+            Some("samples")
+        );
+        browser.search_entry.emit_by_name::<()>("activate", &[]);
+        assert_eq!(browser.table.selected_path(), Some(kick.clone()));
+        assert!(browser.table.focus.contains_focus());
+        assert!(
+            browser.playback.borrow().is_none(),
+            "Enter must not autoplay"
+        );
+        let handled: bool = browser.search_keys.emit_by_name(
+            "key-pressed",
+            &[&gdk::Key::f, &0u32, &gdk::ModifierType::CONTROL_MASK],
+        );
+        assert!(handled);
+        assert!(!browser.table.focus.contains_focus());
+        assert_eq!(browser.search_entry.selection_bounds(), Some((0, 3)));
+        let handled: bool = browser.search_keys.emit_by_name(
+            "key-pressed",
+            &[&gdk::Key::space, &0u32, &gdk::ModifierType::empty()],
+        );
+        assert!(
+            !handled,
+            "the window shortcut must leave Space for the search entry"
+        );
+
+        search_for(&browser, "  KCK   drms  ");
+        assert_eq!(
+            result_paths(&browser.table),
+            vec![kick.clone(), long.clone()]
+        );
+        assert_eq!(
+            browser.table.selected_path(),
+            Some(kick.clone()),
+            "matching selection should survive filtering"
+        );
+        search_for(&browser, "drms kck");
+        assert_eq!(browser.table.visible(), 2);
+        browser.tree.model.row(1).unwrap().set_expanded(true);
+        browser.tree.selection.set_selected(3);
+        assert_eq!(browser.scope.text(), "Synths");
+        assert_eq!(
+            browser.table.visible(),
+            0,
+            "search and folder filters must intersect"
+        );
+        assert_eq!(browser.empty_title.text(), "No matching samples");
+        assert!(browser.empty_hint.text().contains("Clear the filter"));
+        browser.search_entry.emit_by_name::<()>("activate", &[]);
+        assert!(browser.table.selected_path().is_none());
+        browser.search_entry.emit_by_name::<()>("stop-search", &[]);
+        assert!(browser.search_entry.text().is_empty());
+        assert_eq!(browser.table.visible(), 1);
+        assert_eq!(browser.tree.selected_path(), Some(root.join("Synths")));
+        browser.tree.selection.set_selected(0);
+        search_for(&browser, "   ");
+        assert_eq!(browser.table.visible(), 4);
+        assert!(!browser.table.has_query());
+        search_for(&browser, "zzzzzz-no-match");
+        assert_eq!(browser.table.visible(), 0);
+        assert_eq!(browser.stack.visible_child_name().as_deref(), Some("empty"));
+        assert_eq!(browser.status.text(), "0 of 4 samples");
+        search_for(&browser, "");
+        assert_eq!(browser.table.visible(), 4);
+
+        search_for(&browser, "kck");
+        browser.tree.selection.set_selected(2);
+        assert_eq!(browser.table.visible(), 2);
+        assert_eq!(browser.search_entry.text(), "kck");
+        let added = root.join("Drums/E_Kick.wav");
+        write_silent_wav(&added);
+        browser.reload();
+        wait_for_scan(&browser);
+        assert_eq!(browser.table.total(), 5);
+        assert_eq!(browser.table.visible(), 3);
+        assert_eq!(browser.search_entry.text(), "kck");
+        browser.tree.selection.set_selected(0);
+        assert_eq!(browser.table.visible(), 4);
+        browser.table.selection.set_selected(0);
+        space_pressed(&browser, gdk::ModifierType::empty());
+        wait_for_playback(&browser);
+        assert_eq!(
+            browser.table.selected_path(),
+            Some(long.clone()),
+            "playback must skip filtered-out rows"
+        );
+        space_pressed(&browser, gdk::ModifierType::SHIFT_MASK);
+        wait_for_playback(&browser);
+        assert_eq!(browser.table.selected_path(), Some(long.clone()));
+        browser.table.selection.set_selected(0);
+        space_pressed(&browser, gdk::ModifierType::empty());
+        space_pressed(&browser, gdk::ModifierType::empty());
+        assert_eq!(browser.table.selected_path(), Some(long.clone()));
+        assert_eq!(browser.playback.borrow().as_ref().unwrap().path, long);
+        wait_for_playback(&browser);
+        assert_eq!(browser.table.selected_path(), Some(synth.clone()));
+
+        let name = browser
+            .table
+            .view
+            .columns()
+            .item(0)
+            .and_downcast::<gtk::ColumnViewColumn>()
+            .unwrap();
+        browser
+            .table
+            .view
+            .sort_by_column(Some(&name), gtk::SortType::Descending);
+        assert_eq!(
+            result_paths(&browser.table),
+            vec![added.clone(), synth.clone(), long.clone(), kick.clone()]
+        );
+        browser.table.selection.set_selected(0);
+        space_pressed(&browser, gdk::ModifierType::empty());
+        wait_for_playback(&browser);
+        assert_eq!(browser.table.selected_path(), Some(synth.clone()));
+        space_pressed(&browser, gdk::ModifierType::empty());
+        search_for(&browser, "wav");
+        wait_for_playback(&browser);
+        assert_eq!(
+            browser.table.selected_path(),
+            Some(synth),
+            "editing search must cancel advance even when the clip still matches"
+        );
+        browser.table.selection.set_selected(0);
+        assert_eq!(browser.table.selected_path(), Some(added));
+        space_pressed(&browser, gdk::ModifierType::empty());
+        search_for(&browser, "long");
+        wait_for_playback(&browser);
+        assert_eq!(browser.table.visible(), 1);
+        assert!(
+            browser.table.selected_path().is_none(),
+            "a hidden clip must not jump into search results"
+        );
+        browser.search_entry.emit_by_name::<()>("activate", &[]);
+        assert_eq!(browser.table.selected_path(), Some(long));
+        assert!(browser.playback.borrow().is_none());
+        assert_eq!(
+            fs::read(&config_path).unwrap(),
+            saved,
+            "search must not rewrite source settings"
+        );
+        let (restored_window, restored) = build_window_at(app, config_path);
+        wait_for_scan(&restored);
+        assert!(restored.search_entry.text().is_empty());
+        assert_eq!(restored.table.visible(), 5);
+        restored_window.close();
+        window.close();
     }
 
     fn assert_keyboard_auditioning(app: &Application, sandbox: &Path) {
@@ -1185,5 +1595,7 @@ mod tests {
         assert!(broken.add_button.is_sensitive());
         broken_window.close();
         assert_keyboard_auditioning(&app, sandbox.path());
+        assert_search_filtering(&app, sandbox.path());
+        assert_typed_snare_search(&app, sandbox.path());
     }
 }

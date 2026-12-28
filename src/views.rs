@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use audition::catalog::{Folder, Sample};
+use audition::search::SampleSearch;
 use gtk::prelude::*;
 use gtk::{gio, glib};
 
@@ -144,6 +145,9 @@ fn folder_path(row: &gtk::TreeListRow) -> Option<PathBuf> {
 pub struct SampleTable {
     store: gio::ListStore,
     filter: gtk::CustomFilter,
+    search: Rc<RefCell<SampleSearch>>,
+    relevance: gtk::CustomSorter,
+    query_display: gtk::EntryBuffer,
     pub filtered: gtk::FilterListModel,
     pub selection: gtk::SingleSelection,
     pub focus: gtk::EventControllerFocus,
@@ -153,6 +157,8 @@ pub struct SampleTable {
 impl SampleTable {
     pub fn new(selected_folder: Rc<RefCell<Option<PathBuf>>>) -> Self {
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let search = Rc::new(RefCell::new(SampleSearch::default()));
+        let filter_search = Rc::clone(&search);
         let filter = gtk::CustomFilter::new(move |object| {
             let sample = object
                 .downcast_ref::<glib::BoxedAnyObject>()
@@ -162,6 +168,7 @@ impl SampleTable {
                 .borrow()
                 .as_ref()
                 .is_none_or(|folder| sample.is_in_folder(folder))
+                && filter_search.borrow_mut().matches(&sample.path)
         });
         let filtered = gtk::FilterListModel::new(Some(store.clone()), Some(filter.clone()));
         let sorted = gtk::SortListModel::new(Some(filtered.clone()), None::<gtk::Sorter>);
@@ -173,16 +180,69 @@ impl SampleTable {
         let view = gtk::ColumnView::new(Some(selection.clone()));
         let focus = gtk::EventControllerFocus::new();
         view.add_controller(focus.clone());
-        let name = sample_column("Sample", SampleColumn::Name, true, 240);
+        let query_display = gtk::EntryBuffer::new(None::<&str>);
+        let name = sample_column(
+            "Sample",
+            SampleColumn::Name,
+            true,
+            240,
+            &search,
+            &query_display,
+        );
         view.append_column(&name);
-        view.append_column(&sample_column("Format", SampleColumn::Format, false, 80));
-        view.append_column(&sample_column("Folder", SampleColumn::Folder, true, 240));
-        view.append_column(&sample_column("Size", SampleColumn::Size, false, 100));
-        sorted.set_sorter(view.sorter().as_ref());
+        view.append_column(&sample_column(
+            "Format",
+            SampleColumn::Format,
+            false,
+            80,
+            &search,
+            &query_display,
+        ));
+        view.append_column(&sample_column(
+            "Folder",
+            SampleColumn::Folder,
+            true,
+            240,
+            &search,
+            &query_display,
+        ));
+        view.append_column(&sample_column(
+            "Size",
+            SampleColumn::Size,
+            false,
+            100,
+            &search,
+            &query_display,
+        ));
+        let ranking_search = Rc::clone(&search);
+        let relevance = gtk::CustomSorter::new(move |a, b| {
+            let mut search = ranking_search.borrow_mut();
+            if search.is_empty() {
+                return gtk::Ordering::Equal;
+            }
+            let a = a
+                .downcast_ref::<glib::BoxedAnyObject>()
+                .unwrap()
+                .borrow::<Sample>();
+            let b = b
+                .downcast_ref::<glib::BoxedAnyObject>()
+                .unwrap()
+                .borrow::<Sample>();
+            to_gtk_order(search.score(&b.path).cmp(&search.score(&a.path)))
+        });
+        let sorter = gtk::MultiSorter::new();
+        sorter.append(relevance.clone());
+        if let Some(columns) = view.sorter() {
+            sorter.append(columns);
+        }
+        sorted.set_sorter(Some(&sorter));
         view.sort_by_column(Some(&name), gtk::SortType::Ascending);
         Self {
             store,
             filter,
+            search,
+            relevance,
+            query_display,
             filtered,
             selection,
             focus,
@@ -216,12 +276,43 @@ impl SampleTable {
     }
 
     pub fn replace(&self, samples: Vec<Sample>) {
+        self.search.borrow_mut().clear_cache();
         let objects: Vec<_> = samples.into_iter().map(glib::BoxedAnyObject::new).collect();
         self.store.splice(0, self.store.n_items(), &objects);
     }
 
     pub fn refilter(&self) {
         self.filter.changed(gtk::FilterChange::Different);
+    }
+
+    pub fn set_query(&self, query: &str) {
+        let changed = self.search.borrow_mut().set_query(query);
+        // Release the mutable borrow before GTK synchronously invokes the filter.
+        if changed {
+            self.refilter();
+            self.relevance.changed(gtk::SorterChange::Different);
+            self.query_display.set_text(query);
+        }
+    }
+
+    pub fn has_query(&self) -> bool {
+        !self.search.borrow().is_empty()
+    }
+
+    pub fn focus_result(&self) {
+        if self.selection.n_items() == 0 {
+            return;
+        }
+        let position = if self.selection.selected_item().is_some() {
+            self.selection.selected()
+        } else {
+            self.selection.set_selected(0);
+            0
+        };
+        // Scrolling may wait for row realization; move focus into the list now.
+        self.view.grab_focus();
+        self.view
+            .scroll_to(position, None, gtk::ListScrollFlags::FOCUS, None);
     }
 
     pub fn total(&self) -> u32 {
@@ -267,11 +358,16 @@ fn sample_column(
     field: SampleColumn,
     expand: bool,
     width: i32,
+    search: &Rc<RefCell<SampleSearch>>,
+    query_display: &gtk::EntryBuffer,
 ) -> gtk::ColumnViewColumn {
     let factory = gtk::SignalListItemFactory::new();
+    let cell_search = Rc::clone(search);
+    let cell_query = query_display.clone();
     factory.connect_setup(move |_, object| {
         let item = object.downcast_ref::<gtk::ListItem>().unwrap();
         let label = gtk::Label::builder()
+            .use_markup(true)
             .xalign(if matches!(field, SampleColumn::Size) {
                 1.0
             } else {
@@ -283,6 +379,37 @@ fn sample_column(
             .margin_start(12)
             .margin_end(12)
             .build();
+        let model_item = gtk::PropertyExpression::new(
+            gtk::ListItem::static_type(),
+            None::<&gtk::Expression>,
+            "item",
+        );
+        let query = gtk::PropertyExpression::new(
+            gtk::EntryBuffer::static_type(),
+            Some(gtk::ConstantExpression::new(&cell_query)),
+            "text",
+        );
+        let search = Rc::clone(&cell_search);
+        let text = gtk::ClosureExpression::new::<String>(
+            [model_item, query],
+            glib::closure_local!(move |_: glib::Object,
+                                       object: Option<glib::BoxedAnyObject>,
+                                       _query: String| {
+                let Some(object) = object else {
+                    return String::new();
+                };
+                let sample = object.borrow::<Sample>();
+                let text = field.text(&sample);
+                if matches!(field, SampleColumn::Name | SampleColumn::Folder) {
+                    highlighted_text(&mut search.borrow_mut(), &text)
+                } else {
+                    glib::markup_escape_text(&text).into()
+                }
+            }),
+        );
+        // Expressions track both recycled list items and changed search text,
+        // and detach automatically when the target label is destroyed.
+        text.bind(&label, "label", Some(item));
         item.set_child(Some(&label));
     });
     factory.connect_bind(move |_, object| {
@@ -290,7 +417,6 @@ fn sample_column(
         let object = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
         let sample = object.borrow::<Sample>();
         let label = item.child().and_downcast::<gtk::Label>().unwrap();
-        label.set_text(&field.text(&sample));
         label.set_tooltip_text(Some(&sample.path.to_string_lossy()));
     });
     let sorter = gtk::CustomSorter::new(move |a, b| {
@@ -302,11 +428,7 @@ fn sample_column(
             .downcast_ref::<glib::BoxedAnyObject>()
             .unwrap()
             .borrow::<Sample>();
-        match field.compare(&a, &b) {
-            Ordering::Less => gtk::Ordering::Smaller,
-            Ordering::Equal => gtk::Ordering::Equal,
-            Ordering::Greater => gtk::Ordering::Larger,
-        }
+        to_gtk_order(field.compare(&a, &b))
     });
     gtk::ColumnViewColumn::builder()
         .title(title)
@@ -316,4 +438,51 @@ fn sample_column(
         .expand(expand)
         .fixed_width(width)
         .build()
+}
+
+fn to_gtk_order(order: Ordering) -> gtk::Ordering {
+    match order {
+        Ordering::Less => gtk::Ordering::Smaller,
+        Ordering::Equal => gtk::Ordering::Equal,
+        Ordering::Greater => gtk::Ordering::Larger,
+    }
+}
+
+fn highlighted_text(search: &mut SampleSearch, text: &str) -> String {
+    let mut markup = String::new();
+    let mut previous = 0;
+    for range in search.matching_ranges(text) {
+        markup.push_str(&glib::markup_escape_text(&text[previous..range.start]));
+        markup.push_str("<b><u>");
+        markup.push_str(&glib::markup_escape_text(&text[range.clone()]));
+        markup.push_str("</u></b>");
+        previous = range.end;
+    }
+    markup.push_str(&glib::markup_escape_text(&text[previous..]));
+    markup
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn highlight_markup_escapes_filenames_and_clears_with_the_query() {
+        let mut search = SampleSearch::default();
+        search.set_query("snare");
+        assert_eq!(
+            highlighted_text(&mut search, "Snare <&>.wav"),
+            "<b><u>Snare</u></b> &lt;&amp;&gt;.wav"
+        );
+        search.set_query("kck drms");
+        assert_eq!(
+            highlighted_text(&mut search, "Kick.wav"),
+            "<b><u>K</u></b>i<b><u>ck</u></b>.wav"
+        );
+        search.set_query("");
+        assert_eq!(
+            highlighted_text(&mut search, "Kick <&>.wav"),
+            "Kick &lt;&amp;&gt;.wav"
+        );
+    }
 }

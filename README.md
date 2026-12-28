@@ -9,6 +9,7 @@ A minimal, native GTK 4 sample browser for electronic music production.
 - Browse an expandable folder tree, or select **All samples** for the full library.
 - Selecting a folder includes samples in its subfolders.
 - Sort the central list by sample name, format, folder, or file size using column headers.
+- Fuzzy-filter sample names and paths from the search bar, within the current folder.
 - Audition the selected sample with **Space**, or use **Shift+Space** to keep its selection.
 - Rescan after changing files on disk; selection is preserved when possible.
 - Remove a source from the library without deleting any files.
@@ -23,6 +24,31 @@ Sources are stored as JSON in Audition's XDG configuration directory. Malformed
 settings are reported rather than silently overwritten; fix the file and use
 **Rescan** to retry. The sample catalog is rebuilt from disk on startup, not
 stored in a database. There is no automatic filesystem watcher yet.
+
+## Fuzzy search
+
+The search bar filters as you type, with a short delay to avoid rescanning the
+list on every keystroke. Matching is case-insensitive and allows gaps: `kck`
+finds `Kick.wav`. Folder names and extensions are searchable too. Each word
+must match within a filename or folder name, not across unrelated directories.
+Multiple words must all match, in any order: `drms kck` narrows the list to
+matching kicks under a matching drums folder. A word containing `/` can match
+across a path boundary. Empty or whitespace-only queries show all samples
+within the selected folder. Punctuation is not regex or search-operator syntax.
+
+- **Ctrl+F:** focus the search bar and select the current query.
+- **Enter** in the search bar: focus the selected result, or the first result
+  when nothing is selected. This does not start playback.
+- **Escape** in the search bar, or its clear icon: clear the query without
+  changing folders. Space in the search bar types text, not a playback command.
+
+During search, the strongest filename matches come first; folder-only matches
+rank lower, and the chosen column sort breaks score ties. Matching characters
+in names and folders are bold and underlined, including on already-visible
+rows when the query changes. Clearing restores the column sort and removes
+highlighting. Playback follows the displayed result order. Editing the query
+cancels deferred playback advancement without interrupting the current sound.
+The query survives folder changes and rescans but is not saved between launches.
 
 ## Keyboard auditioning
 
@@ -114,8 +140,8 @@ Each slice should remain runnable and receive its own commit.
 5. **Auditioning:** quick playback from the list and keyboard controls.
 6. **Visualization:** waveform and frequency spectrum during playback.
 
-The foundation, folder browsing, and keyboard auditioning are implemented.
-Fuzzy search, editable labels, and visualization remain separate slices.
+The foundation, folder browsing, fuzzy search, and keyboard auditioning are implemented.
+Editable labels and visualization remain separate slices.
 The audio backend is independent of the interface; its decoding tests use a
 silent sink and do not need speakers or an audio server.
 No web frontend or database is needed at this stage.
@@ -125,5 +151,6 @@ No web frontend or database is needed at this stage.
 - [src/catalog.rs](src/catalog.rs): filesystem discovery and directory hierarchy.
 - [src/config.rs](src/config.rs): source-folder validation and atomic settings writes.
 - [src/playback.rs](src/playback.rs): asynchronous GStreamer playback and decoding tests.
+- [src/search.rs](src/search.rs): reusable, case-insensitive fuzzy matching and unit tests.
 - [src/views.rs](src/views.rs): virtualized GTK folder tree and sortable sample table.
 - [src/ui.rs](src/ui.rs): window, source actions, background tasks, and GUI integration test.
