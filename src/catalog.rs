@@ -8,12 +8,14 @@ const AUDIO_EXTENSIONS: &[&str] = &[
     "wav", "wave", "aif", "aiff", "flac", "ogg", "oga", "opus", "mp3", "m4a", "aac", "caf",
 ];
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Sample {
     pub path: PathBuf,
     pub name: String,
     pub format: String,
     pub size_bytes: u64,
+    /// None until background analysis finishes; unavailable is a cached result.
+    pub bpm: Option<crate::bpm::BpmResult>,
 }
 
 impl Sample {
@@ -94,6 +96,7 @@ pub fn scan(roots: &[PathBuf]) -> Catalog {
                             name: entry.file_name().to_string_lossy().into_owned(),
                             format,
                             size_bytes: metadata.len(),
+                            bpm: None,
                         });
                     }
                     Err(error) => catalog.warnings.push(error.to_string()),
@@ -211,6 +214,7 @@ mod tests {
             name: "kick.wav".into(),
             format: "WAV".into(),
             size_bytes: 0,
+            bpm: None,
         };
         assert!(sample.is_in_folder(Path::new("/samples/Drums")));
         assert!(sample.is_in_folder(Path::new("/samples/Drums/Kicks")));

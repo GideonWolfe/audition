@@ -1,6 +1,7 @@
 {
   "$schema": "./config.schema.json",
   "roots": [],
+  "hidden_columns": [],
   "theme": {
     "accent_color": null
   }

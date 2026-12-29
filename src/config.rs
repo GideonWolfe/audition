@@ -103,12 +103,46 @@ pub struct ThemeConfig {
     pub accent_color: Option<AccentColor>,
 }
 
+/// Stable settings keys, independent of the displayed table headings.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SampleColumn {
+    Name,
+    Format,
+    Folder,
+    Size,
+    Bpm,
+}
+
+impl SampleColumn {
+    pub const ALL: [Self; 5] = [
+        Self::Name,
+        Self::Format,
+        Self::Folder,
+        Self::Size,
+        Self::Bpm,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Name => "Sample",
+            Self::Format => "Format",
+            Self::Folder => "Folder",
+            Self::Size => "Size",
+            Self::Bpm => "BPM",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SourceConfig {
     #[serde(default)]
     pub roots: Vec<PathBuf>,
     #[serde(default)]
     pub theme: ThemeConfig,
+    /// Missing settings keep all current and future columns visible.
+    #[serde(default)]
+    pub hidden_columns: Vec<SampleColumn>,
 }
 
 impl SourceConfig {
@@ -195,6 +229,28 @@ mod tests {
             io::ErrorKind::InvalidData
         );
         assert_eq!(fs::read(&path).unwrap(), b"not json");
+    }
+
+    #[test]
+    fn column_visibility_defaults_and_survives_source_changes() {
+        let mut config: SourceConfig = serde_json::from_str(r#"{"roots":[]}"#).unwrap();
+        assert!(config.hidden_columns.is_empty());
+        config.hidden_columns = vec![SampleColumn::Folder, SampleColumn::Bpm];
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings/sources.json");
+        config.add_root(directory.path()).unwrap();
+        config.save(&path).unwrap();
+        assert_eq!(SourceConfig::load(&path).unwrap(), config);
+        config.remove_root(directory.path());
+        config.save(&path).unwrap();
+        assert_eq!(SourceConfig::load(&path).unwrap(), config);
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json["hidden_columns"], serde_json::json!(["folder", "bpm"]));
+
+        config.hidden_columns = SampleColumn::ALL.to_vec();
+        config.save(&path).unwrap();
+        assert_eq!(SourceConfig::load(&path).unwrap(), config);
+        assert!(serde_json::from_str::<SourceConfig>(r#"{"hidden_columns":["typo"]}"#).is_err());
     }
 
     #[test]

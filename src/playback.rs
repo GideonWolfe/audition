@@ -1,5 +1,8 @@
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 
+use crate::spectrum::{SpectrumFrame, SpectrumQueue};
 use gst::prelude::*;
 use gst::{MessageView, glib};
 
@@ -13,6 +16,8 @@ pub enum PlaybackEvent {
 pub struct Playback {
     pipeline: gst::Element,
     _watch: gst::bus::BusWatchGuard,
+    spectrum: Rc<RefCell<SpectrumQueue>>,
+    spectrum_error: Option<String>,
 }
 
 impl Playback {
@@ -38,12 +43,54 @@ impl Playback {
         if let Some(sink) = audio_sink {
             pipeline.set_property("audio-sink", sink);
         }
+        let filter = gst::ElementFactory::make("spectrum")
+            .property("bands", 1024u32)
+            .property("threshold", -90i32)
+            .property("interval", 33_000_000u64)
+            .property("multi-channel", true)
+            .property("message-phase", false)
+            .property("post-messages", true)
+            .build();
+        let spectrum_error = match filter {
+            Ok(filter) => {
+                pipeline.set_property("audio-filter", &filter);
+                None
+            }
+            Err(error) => Some(format!(
+                "GStreamer's spectrum plugin is unavailable: {error}"
+            )),
+        };
+        let spectrum = Rc::new(RefCell::new(SpectrumQueue::default()));
+        let spectrum_messages = Rc::clone(&spectrum);
         let bus = pipeline.bus().ok_or("Audio playback has no message bus.")?;
         let mut completed = false;
         let watch = bus
             .add_watch_local(move |_, message| {
                 if !completed {
                     let event = match message.view() {
+                        MessageView::Element(element) => {
+                            if let Some(structure) = element.structure() {
+                                if structure.name() == "spectrum" {
+                                    let rate = message
+                                        .src()
+                                        .and_then(|source| source.downcast_ref::<gst::Element>())
+                                        .and_then(|source| source.static_pad("src"))
+                                        .and_then(|pad| pad.current_caps())
+                                        .and_then(|caps| {
+                                            caps.structure(0)
+                                                .and_then(|format| format.get::<i32>("rate").ok())
+                                        });
+                                    if let Some(rate) = rate.filter(|rate| *rate > 0) {
+                                        if let Some(frame) =
+                                            SpectrumFrame::from_message(structure, rate as u32)
+                                        {
+                                            spectrum_messages.borrow_mut().push(frame);
+                                        }
+                                    }
+                                }
+                            }
+                            None
+                        }
                         MessageView::Eos(_) => Some(PlaybackEvent::Finished),
                         MessageView::Error(error) => {
                             Some(PlaybackEvent::Failed(error.error().to_string()))
@@ -63,12 +110,29 @@ impl Playback {
         let playback = Self {
             pipeline,
             _watch: watch,
+            spectrum,
+            spectrum_error,
         };
         playback
             .pipeline
             .set_state(gst::State::Playing)
             .map_err(|error| format!("Could not start audio playback: {error}"))?;
         Ok(playback)
+    }
+
+    /// Current stream time, queried without blocking the UI thread.
+    pub fn position(&self) -> Option<f64> {
+        self.pipeline
+            .query_position::<gst::ClockTime>()
+            .map(|time| time.nseconds() as f64 / 1_000_000_000.0)
+    }
+
+    pub fn take_spectrum(&self, position: f64) -> Vec<SpectrumFrame> {
+        self.spectrum.borrow_mut().take_due(position)
+    }
+
+    pub fn spectrum_error(&self) -> Option<&str> {
+        self.spectrum_error.as_deref()
     }
 }
 
@@ -170,6 +234,100 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         assert!(Playback::start(&directory.path().join("missing.wav"), None, |_| {}).is_err());
         assert!(Playback::start(directory.path(), None, |_| {}).is_err());
+    }
+
+    #[test]
+    fn live_spectrum_tracks_playback_time_and_opposite_phase_tones() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("live stereo.wav");
+        let mut writer = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 8_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for frame in 0..8_000 {
+            let frequency = if frame < 4_000 { 500.0 } else { 2_000.0 };
+            let sample = ((std::f64::consts::TAU * frequency * f64::from(frame) / 8_000.0).sin()
+                * 16_000.0) as i16;
+            writer.write_sample(sample).unwrap();
+            writer.write_sample(-sample).unwrap();
+        }
+        writer.finalize().unwrap();
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                gst::init().unwrap();
+                let sink = gst::ElementFactory::make("fakesink")
+                    .property("sync", true)
+                    .build()
+                    .unwrap();
+                let main_loop = glib::MainLoop::new(Some(&context), false);
+                let completed_loop = main_loop.clone();
+                let result = Rc::new(RefCell::new(None));
+                let completed_result = Rc::clone(&result);
+                let playback = Playback::start(&path, Some(&sink), move |event| {
+                    completed_result.replace(Some(event));
+                    completed_loop.quit();
+                })
+                .unwrap();
+                assert!(playback.spectrum_error().is_none());
+                let frames = Rc::new(RefCell::new(Vec::new()));
+                // This main context is private: collect bus messages at EOS, then
+                // verify their stream times and spectral content without a GTK UI.
+                let deadline_loop = main_loop.clone();
+                let deadline = glib::timeout_source_new(
+                    Duration::from_secs(5),
+                    None,
+                    glib::Priority::DEFAULT,
+                    move || {
+                        deadline_loop.quit();
+                        glib::ControlFlow::Break
+                    },
+                );
+                deadline.attach(Some(&context));
+                main_loop.run();
+                deadline.destroy();
+                assert_eq!(result.borrow_mut().take(), Some(PlaybackEvent::Finished));
+                assert!(
+                    playback.take_spectrum(0.0).is_empty(),
+                    "future audio must not appear before playback"
+                );
+                frames.borrow_mut().extend(playback.take_spectrum(0.45));
+                assert!(
+                    frames.borrow().len() >= 8,
+                    "real spectrum messages should be captured"
+                );
+                assert!(frames.borrow().iter().all(|frame| frame.end_time <= 0.45));
+                let frames = frames.borrow();
+                let early = frames.iter().find(|frame| frame.end_time > 0.25).unwrap();
+                assert_eq!(early.sample_rate, 8_000);
+                let strongest = |frame: &SpectrumFrame| {
+                    let (band, level) = frame
+                        .levels
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .unwrap();
+                    assert!(
+                        *level > -25.0,
+                        "anti-phase channels must retain their tone: {level}"
+                    );
+                    crate::spectrum::frequency_at(
+                        frame.sample_rate,
+                        (band as f64 + 0.5) / crate::spectrum::BANDS as f64,
+                    )
+                };
+                assert!((strongest(early) / 500.0 - 1.0).abs() < 0.08);
+                let late = playback.take_spectrum(1.0);
+                let late = late.iter().find(|frame| frame.end_time > 0.85).unwrap();
+                assert!((strongest(late) / 2_000.0 - 1.0).abs() < 0.08);
+            })
+            .unwrap();
     }
 
     #[test]

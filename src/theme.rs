@@ -101,6 +101,8 @@ fn accent_css(scope: &str, accent: &AccentColor) -> String {
     format!(
         ".{scope} .audition-samples row:selected {{ background-color: {color}; color: {foreground}; }}\n\
          .{scope} .audition-samples row:selected label {{ color: {foreground}; }}\n\
+         .{scope} .audition-samples:focus-visible {{ outline-color: {color}; }}\n\
+         .{scope} .audition-samples :focus-visible {{ outline-color: {color}; }}\n\
          .{scope} .audition-playback-status {{ color: {color}; }}"
     )
 }
@@ -118,6 +120,8 @@ mod tests {
                 .all(|line| line.starts_with(".audition-theme-1 "))
         );
         assert!(css.contains("background-color: #ffcc00; color: #000000"));
+        assert!(css.contains(".audition-samples:focus-visible { outline-color: #ffcc00; }"));
+        assert!(css.contains(".audition-samples :focus-visible { outline-color: #ffcc00; }"));
         assert!(!css.contains("@define-color"));
     }
 
@@ -126,6 +130,7 @@ mod tests {
         let accent = AccentColor::try_from("#3366ff80".to_owned()).unwrap();
         let css = accent_css("audition-theme-1", &accent);
         assert!(css.contains("background-color: rgba(51, 102, 255, 0.50196078)"));
+        assert!(css.contains("outline-color: rgba(51, 102, 255, 0.50196078)"));
         assert!(css.contains("color: @theme_fg_color"));
         let rgba = gdk::RGBA::parse(accent.css_color()).unwrap();
         assert!((rgba.alpha() - 128.0 / 255.0).abs() < 0.000001);

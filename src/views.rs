@@ -1,16 +1,39 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use audition::bpm::{BpmFilter, BpmResult, BpmUpdate};
 use audition::catalog::{Folder, Sample};
-use audition::config::AccentColor;
+use audition::config::{AccentColor, SampleColumn};
 use audition::search::SampleSearch;
 use gtk::prelude::*;
 use gtk::{gio, glib};
 
 struct FolderItem(Option<Arc<Folder>>);
+
+#[derive(Clone, Copy)]
+pub enum RowNavigation {
+    Previous,
+    Next,
+    First,
+    Last,
+}
+
+impl RowNavigation {
+    fn position(self, current: u32, count: u32) -> Option<u32> {
+        let last = count.checked_sub(1)?;
+        Some(match self {
+            Self::First => 0,
+            Self::Last => last,
+            Self::Previous | Self::Next if current >= count => 0,
+            Self::Previous => current.saturating_sub(1),
+            Self::Next => current.saturating_add(1).min(last),
+        })
+    }
+}
 
 pub struct FolderTree {
     store: gio::ListStore,
@@ -108,6 +131,53 @@ impl FolderTree {
         folder_path(&row)
     }
 
+    pub fn focus_selected(&self) {
+        if self.selection.selected_item().is_none() {
+            self.selection.set_selected(0);
+        }
+        self.view.grab_focus();
+        self.view
+            .scroll_to(self.selection.selected(), gtk::ListScrollFlags::FOCUS, None);
+    }
+
+    pub fn navigate(&self, navigation: RowNavigation) {
+        if let Some(position) =
+            navigation.position(self.selection.selected(), self.selection.n_items())
+        {
+            self.selection.set_selected(position);
+            self.focus_selected();
+        }
+    }
+
+    pub fn collapse_or_parent(&self) {
+        let Some(row) = self.model.row(self.selection.selected()) else {
+            return;
+        };
+        if row.is_expanded() {
+            row.set_expanded(false);
+        } else if let Some(parent) = row.parent() {
+            self.selection.set_selected(parent.position());
+        }
+        self.focus_selected();
+    }
+
+    /// Returns false at a leaf so Right/l can move into the sample results.
+    pub fn expand_or_child(&self) -> bool {
+        let Some(row) = self.model.row(self.selection.selected()) else {
+            return false;
+        };
+        if !row.is_expandable() {
+            return false;
+        }
+        if row.is_expanded() {
+            self.selection.set_selected(row.position() + 1);
+        } else {
+            row.set_expanded(true);
+        }
+        self.focus_selected();
+        true
+    }
+
     pub fn replace(&self, folders: Vec<Arc<Folder>>, selected: Option<&Path>) {
         let mut objects = vec![glib::BoxedAnyObject::new(FolderItem(None))];
         objects.extend(
@@ -149,6 +219,11 @@ pub struct SampleTable {
     search: Rc<RefCell<SampleSearch>>,
     relevance: gtk::CustomSorter,
     query_display: gtk::EntryBuffer,
+    display_serial: Cell<u64>,
+    bpm_filter: Rc<RefCell<BpmFilter>>,
+    bpm_column: gtk::ColumnViewColumn,
+    pub columns: [(SampleColumn, gtk::ColumnViewColumn); 5],
+    objects: RefCell<HashMap<PathBuf, glib::BoxedAnyObject>>,
     pub filtered: gtk::FilterListModel,
     pub selection: gtk::SingleSelection,
     pub focus: gtk::EventControllerFocus,
@@ -162,6 +237,8 @@ impl SampleTable {
     ) -> Self {
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
         let search = Rc::new(RefCell::new(SampleSearch::default()));
+        let bpm_filter = Rc::new(RefCell::new(BpmFilter::default()));
+        let filter_bpm = Rc::clone(&bpm_filter);
         let filter_search = Rc::clone(&search);
         let filter = gtk::CustomFilter::new(move |object| {
             let sample = object
@@ -173,6 +250,7 @@ impl SampleTable {
                 .as_ref()
                 .is_none_or(|folder| sample.is_in_folder(folder))
                 && filter_search.borrow_mut().matches(&sample.path)
+                && filter_bpm.borrow().matches(sample.bpm.as_ref())
         });
         let filtered = gtk::FilterListModel::new(Some(store.clone()), Some(filter.clone()));
         let sorted = gtk::SortListModel::new(Some(filtered.clone()), None::<gtk::Sorter>);
@@ -186,43 +264,29 @@ impl SampleTable {
         let focus = gtk::EventControllerFocus::new();
         view.add_controller(focus.clone());
         let query_display = gtk::EntryBuffer::new(None::<&str>);
-        let name = sample_column(
-            "Sample",
-            SampleColumn::Name,
-            true,
-            240,
-            &search,
-            &query_display,
-            accent_display,
-        );
-        view.append_column(&name);
-        view.append_column(&sample_column(
-            "Format",
-            SampleColumn::Format,
-            false,
-            80,
-            &search,
-            &query_display,
-            accent_display,
-        ));
-        view.append_column(&sample_column(
-            "Folder",
-            SampleColumn::Folder,
-            true,
-            240,
-            &search,
-            &query_display,
-            accent_display,
-        ));
-        view.append_column(&sample_column(
-            "Size",
-            SampleColumn::Size,
-            false,
-            100,
-            &search,
-            &query_display,
-            accent_display,
-        ));
+        let columns = SampleColumn::ALL.map(|field| {
+            let (expand, width) = match field {
+                SampleColumn::Name | SampleColumn::Folder => (true, 240),
+                SampleColumn::Format => (false, 80),
+                SampleColumn::Size => (false, 100),
+                // Let GTK measure the header and realized tempo labels. Their
+                // natural width changes as analysis arrives or fonts change.
+                SampleColumn::Bpm => (false, -1),
+            };
+            let column = sample_column(
+                field.title(),
+                field,
+                expand,
+                width,
+                &search,
+                &query_display,
+                accent_display,
+            );
+            view.append_column(&column);
+            (field, column)
+        });
+        let name = &columns[0].1;
+        let bpm_column = columns[4].1.clone();
         let ranking_search = Rc::clone(&search);
         let relevance = gtk::CustomSorter::new(move |a, b| {
             let mut search = ranking_search.borrow_mut();
@@ -245,13 +309,18 @@ impl SampleTable {
             sorter.append(columns);
         }
         sorted.set_sorter(Some(&sorter));
-        view.sort_by_column(Some(&name), gtk::SortType::Ascending);
+        view.sort_by_column(Some(name), gtk::SortType::Ascending);
         Self {
             store,
             filter,
             search,
             relevance,
             query_display,
+            display_serial: Cell::new(0),
+            bpm_filter,
+            bpm_column,
+            columns,
+            objects: RefCell::new(HashMap::new()),
             filtered,
             selection,
             focus,
@@ -287,7 +356,68 @@ impl SampleTable {
     pub fn replace(&self, samples: Vec<Sample>) {
         self.search.borrow_mut().clear_cache();
         let objects: Vec<_> = samples.into_iter().map(glib::BoxedAnyObject::new).collect();
+        self.objects.replace(
+            objects
+                .iter()
+                .map(|object| (object.borrow::<Sample>().path.clone(), object.clone()))
+                .collect(),
+        );
         self.store.splice(0, self.store.n_items(), &objects);
+    }
+
+    pub fn samples(&self) -> Vec<Sample> {
+        (0..self.store.n_items())
+            .map(|position| {
+                self.store
+                    .item(position)
+                    .and_downcast::<glib::BoxedAnyObject>()
+                    .unwrap()
+                    .borrow::<Sample>()
+                    .clone()
+            })
+            .collect()
+    }
+
+    pub fn update_bpm(&self, updates: Vec<BpmUpdate>) {
+        if updates.is_empty() {
+            return;
+        }
+        {
+            let objects = self.objects.borrow();
+            for update in updates {
+                if let Some(object) = objects.get(&update.path) {
+                    object.borrow_mut::<Sample>().bpm = Some(update.result);
+                }
+            }
+        }
+        // Keep row objects intact so updates do not restart visualizers or
+        // playback. One revision refreshes all realized labels per batch.
+        self.refresh_labels();
+        if self.bpm_filter.borrow().is_active() {
+            self.refilter();
+        }
+        if let Some(sorter) = self.view.sorter().and_downcast::<gtk::ColumnViewSorter>() {
+            // Other columns already provide a total order. Avoid re-sorting
+            // the entire library when only unused tempo metadata changed.
+            if sorter.primary_sort_column().as_ref() == Some(&self.bpm_column) {
+                sorter.changed(gtk::SorterChange::Different);
+            }
+        }
+    }
+
+    fn refresh_labels(&self) {
+        let serial = self.display_serial.get().wrapping_add(1);
+        self.display_serial.set(serial);
+        self.query_display.set_text(serial.to_string());
+    }
+
+    pub fn set_bpm_filter(&self, filter: BpmFilter) {
+        self.bpm_filter.replace(filter);
+        self.refilter();
+    }
+
+    pub fn has_filters(&self) -> bool {
+        self.has_query() || self.bpm_filter.borrow().is_active()
     }
 
     pub fn refilter(&self) {
@@ -300,7 +430,7 @@ impl SampleTable {
         if changed {
             self.refilter();
             self.relevance.changed(gtk::SorterChange::Different);
-            self.query_display.set_text(query);
+            self.refresh_labels();
         }
     }
 
@@ -324,6 +454,15 @@ impl SampleTable {
             .scroll_to(position, None, gtk::ListScrollFlags::FOCUS, None);
     }
 
+    pub fn navigate(&self, navigation: RowNavigation) {
+        if let Some(position) =
+            navigation.position(self.selection.selected(), self.selection.n_items())
+        {
+            self.selection.set_selected(position);
+            self.focus_result();
+        }
+    }
+
     pub fn total(&self) -> u32 {
         self.store.n_items()
     }
@@ -333,21 +472,23 @@ impl SampleTable {
     }
 }
 
-#[derive(Clone, Copy)]
-enum SampleColumn {
-    Name,
-    Format,
-    Folder,
-    Size,
+trait SampleColumnDisplay {
+    fn text(self, sample: &Sample) -> String;
+    fn compare(self, a: &Sample, b: &Sample) -> Ordering;
 }
 
-impl SampleColumn {
+impl SampleColumnDisplay for SampleColumn {
     fn text(self, sample: &Sample) -> String {
         match self {
             Self::Name => sample.name.clone(),
             Self::Format => sample.format.clone(),
             Self::Folder => sample.folder().to_string_lossy().into_owned(),
             Self::Size => glib::format_size(sample.size_bytes).into(),
+            Self::Bpm => match sample.bpm.as_ref() {
+                Some(BpmResult::Estimated { bpm, .. }) => format!("≈{bpm:.1}"),
+                Some(BpmResult::Unavailable(_)) => "—".into(),
+                None => "…".into(),
+            },
         }
     }
 
@@ -357,6 +498,15 @@ impl SampleColumn {
             Self::Format => a.format.cmp(&b.format),
             Self::Folder => a.folder().cmp(b.folder()),
             Self::Size => a.size_bytes.cmp(&b.size_bytes),
+            Self::Bpm => match (
+                a.bpm.as_ref().and_then(BpmResult::tempo),
+                b.bpm.as_ref().and_then(BpmResult::tempo),
+            ) {
+                (Some(a), Some(b)) => a.total_cmp(&b),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            },
         };
         order.then_with(|| a.path.cmp(&b.path))
     }
@@ -384,7 +534,13 @@ fn sample_column(
             } else {
                 0.0
             })
-            .ellipsize(gtk::pango::EllipsizeMode::End)
+            // An ellipsized label reports a tiny minimum width, allowing the
+            // last column to squeeze tempos down to just one or two digits.
+            .ellipsize(if matches!(field, SampleColumn::Bpm) {
+                gtk::pango::EllipsizeMode::None
+            } else {
+                gtk::pango::EllipsizeMode::End
+            })
             .margin_top(8)
             .margin_bottom(8)
             .margin_start(12)
@@ -434,6 +590,34 @@ fn sample_column(
         // Expressions track both recycled list items and changed search text,
         // and detach automatically when the target label is destroyed.
         text.bind(&label, "label", Some(item));
+        if matches!(field, SampleColumn::Bpm) {
+            let model_item = gtk::PropertyExpression::new(
+                gtk::ListItem::static_type(),
+                None::<&gtk::Expression>,
+                "item",
+            );
+            let revision = gtk::PropertyExpression::new(
+                gtk::EntryBuffer::static_type(),
+                Some(gtk::ConstantExpression::new(&cell_query)),
+                "text",
+            );
+            gtk::ClosureExpression::new::<String>(
+                [model_item, revision],
+                glib::closure_local!(
+                    move |_: glib::Object,
+                          object: Option<glib::BoxedAnyObject>,
+                          _revision: String| {
+                        object.map_or_else(String::new, |object| {
+                            object.borrow::<Sample>().bpm.as_ref().map_or_else(
+                                || "BPM has not been analyzed yet.".into(),
+                                BpmResult::tooltip,
+                            )
+                        })
+                    }
+                ),
+            )
+            .bind(&label, "tooltip-text", Some(item));
+        }
         item.set_child(Some(&label));
     });
     factory.connect_bind(move |_, object| {
@@ -441,7 +625,9 @@ fn sample_column(
         let object = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
         let sample = object.borrow::<Sample>();
         let label = item.child().and_downcast::<gtk::Label>().unwrap();
-        label.set_tooltip_text(Some(&sample.path.to_string_lossy()));
+        if !matches!(field, SampleColumn::Bpm) {
+            label.set_tooltip_text(Some(&sample.path.to_string_lossy()));
+        }
     });
     let sorter = gtk::CustomSorter::new(move |a, b| {
         let a = a
@@ -512,6 +698,23 @@ fn highlighted_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_navigation_handles_empty_unselected_and_boundary_positions() {
+        use RowNavigation::*;
+        for navigation in [Previous, Next, First, Last] {
+            assert_eq!(navigation.position(gtk::INVALID_LIST_POSITION, 0), None);
+            assert_eq!(navigation.position(0, 1), Some(0));
+        }
+        assert_eq!(Next.position(gtk::INVALID_LIST_POSITION, 5), Some(0));
+        assert_eq!(Previous.position(gtk::INVALID_LIST_POSITION, 5), Some(0));
+        assert_eq!(Previous.position(0, 5), Some(0));
+        assert_eq!(Previous.position(3, 5), Some(2));
+        assert_eq!(Next.position(3, 5), Some(4));
+        assert_eq!(Next.position(4, 5), Some(4));
+        assert_eq!(First.position(4, 5), Some(0));
+        assert_eq!(Last.position(0, 5), Some(4));
+    }
 
     #[test]
     fn highlight_markup_escapes_filenames_and_clears_with_the_query() {

@@ -1,5 +1,7 @@
+mod live_spectrum;
 mod ui;
 mod views;
+mod visualizers;
 
 use gtk::prelude::*;
 use gtk::{Application, glib};

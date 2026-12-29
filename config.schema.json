@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Audition configuration",
-  "description": "Sample sources and optional app theme. Missing theme settings inherit GTK.",
+  "description": "Sample sources, table column visibility, and optional app theme. Missing theme settings inherit GTK.",
   "type": "object",
   "properties": {
     "$schema": {
@@ -12,6 +12,15 @@
       "items": { "type": "string" },
       "default": [],
       "description": "Sample source directories. Audition canonicalizes folders added in the UI."
+    },
+    "hidden_columns": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": ["name", "format", "folder", "size", "bpm"]
+      },
+      "default": [],
+      "description": "Hidden sample table columns. An empty or missing list shows all columns. The name key refers to the Sample heading."
     },
     "theme": {
       "type": "object",
